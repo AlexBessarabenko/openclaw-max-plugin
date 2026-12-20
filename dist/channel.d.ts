@@ -106,12 +106,17 @@ export declare function rawUploadMaxMedia(bot: Bot, type: MaxUploadType, data: B
     payload: Record<string, unknown>;
 }>;
 /**
- * Send one media message. Remote image URLs ride by URL (attachment
- * payload.url) — MAX fetches the link server-side, no upload round trip;
- * the host is screened the same way the download path is (private/loopback
- * hosts are refused). Everything else (non-image URLs, local files) goes
- * through the SSRF-guarded download + upload flow.
+ * Resolve one media source (remote URL or local path) into a wire attachment.
+ * Remote image URLs ride by URL (attachment payload.url) — MAX fetches the
+ * link server-side, no upload round trip; the host is screened the same way
+ * the download path is (private/loopback hosts are refused). Everything else
+ * (non-image URLs, local files) goes through the SSRF-guarded
+ * download + upload flow.
  */
+export declare function resolveMaxMediaAttachment(bot: Bot, mediaUrl: string, params: {
+    mediaReadFile?: (filePath: string) => Promise<Buffer>;
+    mediaLocalRoots?: readonly string[];
+}): Promise<Record<string, unknown>>;
 export declare function sendMaxMedia(bot: Bot, params: {
     to: string;
     text?: string;

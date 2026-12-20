@@ -442,7 +442,7 @@ function extractSentMessageId(sent: any): string {
  * (non-image URLs, local files) goes through the SSRF-guarded
  * download + upload flow.
  */
-async function resolveMaxMediaAttachment(
+export async function resolveMaxMediaAttachment(
   bot: Bot,
   mediaUrl: string,
   params: {
@@ -486,6 +486,22 @@ async function resolveMaxMediaAttachment(
  * hosts are refused). Everything else (non-image URLs, local files) goes
  * through the SSRF-guarded download + upload flow.
  */
+
+/** Best-effort MAX "sending_*" status while media is being uploaded (group/channel chat ids only). */
+function notifyMaxUploadStatus(bot: Bot, to: string, filename: string, contentType?: string): void {
+  try {
+    const t = normalizeMaxTarget(to);
+    if (/^user:/i.test(t)) return;
+    const chatId = Number(t);
+    if (!Number.isFinite(chatId)) return;
+    const type = resolveMaxUploadType(filename, contentType);
+    const action = type === "image" ? "sending_photo" : type === "video" ? "sending_video" : type === "audio" ? "sending_audio" : "sending_file";
+    bot.api.sendAction(chatId, action as any).catch(() => {});
+  } catch {
+    // best-effort indicator
+  }
+}
+
 export async function sendMaxMedia(
   bot: Bot,
   params: {
@@ -497,6 +513,7 @@ export async function sendMaxMedia(
     extra?: Record<string, unknown>;
   },
 ): Promise<string> {
+  notifyMaxUploadStatus(bot, params.to, params.mediaUrl.split("?")[0].split("/").pop() ?? "file");
   const attachment = await resolveMaxMediaAttachment(bot, params.mediaUrl, params);
   const sent = await sendMaxMessage(bot, params.to, params.text ?? "", {
     ...(params.extra ?? {}),
@@ -556,6 +573,7 @@ export async function sendMaxMediaGroup(
   for (let i = 0; i < groups.length; i++) {
     const attachments: Record<string, unknown>[] = [];
     for (const mediaUrl of groups[i]) {
+      notifyMaxUploadStatus(bot, params.to, mediaUrl.split("?")[0].split("/").pop() ?? "file");
       attachments.push(await resolveMaxMediaAttachment(bot, mediaUrl, params));
     }
     const sent = await sendMaxMessage(bot, params.to, i === 0 ? (params.text ?? "") : "", {

@@ -342,7 +342,7 @@ function extractSentMessageId(sent) {
  * (non-image URLs, local files) goes through the SSRF-guarded
  * download + upload flow.
  */
-async function resolveMaxMediaAttachment(bot, mediaUrl, params) {
+export async function resolveMaxMediaAttachment(bot, mediaUrl, params) {
     if (/^https?:\/\//i.test(mediaUrl)) {
         const filename = decodeURIComponent(new URL(mediaUrl).pathname.split("/").pop() ?? "") || "file";
         if (resolveMaxUploadType(filename) === "image") {
@@ -372,7 +372,25 @@ async function resolveMaxMediaAttachment(bot, mediaUrl, params) {
  * hosts are refused). Everything else (non-image URLs, local files) goes
  * through the SSRF-guarded download + upload flow.
  */
+/** Best-effort MAX "sending_*" status while media is being uploaded (group/channel chat ids only). */
+function notifyMaxUploadStatus(bot, to, filename, contentType) {
+    try {
+        const t = normalizeMaxTarget(to);
+        if (/^user:/i.test(t))
+            return;
+        const chatId = Number(t);
+        if (!Number.isFinite(chatId))
+            return;
+        const type = resolveMaxUploadType(filename, contentType);
+        const action = type === "image" ? "sending_photo" : type === "video" ? "sending_video" : type === "audio" ? "sending_audio" : "sending_file";
+        bot.api.sendAction(chatId, action).catch(() => { });
+    }
+    catch {
+        // best-effort indicator
+    }
+}
 export async function sendMaxMedia(bot, params) {
+    notifyMaxUploadStatus(bot, params.to, params.mediaUrl.split("?")[0].split("/").pop() ?? "file");
     const attachment = await resolveMaxMediaAttachment(bot, params.mediaUrl, params);
     const sent = await sendMaxMessage(bot, params.to, params.text ?? "", {
         ...(params.extra ?? {}),
@@ -422,6 +440,7 @@ export async function sendMaxMediaGroup(bot, params) {
     for (let i = 0; i < groups.length; i++) {
         const attachments = [];
         for (const mediaUrl of groups[i]) {
+            notifyMaxUploadStatus(bot, params.to, mediaUrl.split("?")[0].split("/").pop() ?? "file");
             attachments.push(await resolveMaxMediaAttachment(bot, mediaUrl, params));
         }
         const sent = await sendMaxMessage(bot, params.to, i === 0 ? (params.text ?? "") : "", {

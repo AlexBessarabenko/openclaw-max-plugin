@@ -460,6 +460,19 @@ export const maxMessageActions: ChannelMessageActionAdapter = {
 
       const attachments: Record<string, unknown>[] = [];
       if (buttons) attachments.push(buttons);
+      const stickerIdParam = readStringParam(params, "stickerId");
+      if (stickerIdParam) {
+        assertActionEnabled(account, "sticker");
+        if (share || forward || text.trim() || params.media || params.mediaUrl || buttons) {
+          throw new Error("MAX sticker send cannot be combined with text, media, buttons or share");
+        }
+        const messageId = await sendMaxBody(bot, to, {
+          attachments: [{ type: "sticker", payload: { code: stickerIdParam } }],
+          ...(opts.notify !== undefined ? { notify: opts.notify } : {}),
+          ...(replyTo ? { link: { type: "reply", mid: replyTo } } : {}),
+        });
+        return jsonResult({ ok: true, to, stickerCode: stickerIdParam, messageId });
+      }
       const mediaUrls = [
         ...(typeof params.media === "string" ? [params.media] : Array.isArray(params.media) ? params.media : []),
         ...(typeof params.mediaUrl === "string" ? [params.mediaUrl] : []),
@@ -515,7 +528,17 @@ export const maxMessageActions: ChannelMessageActionAdapter = {
       await assertMessageActionAdmitted(cfg, accountId, account, messageId, "edit", owner, bot);
       try {
         const body: Record<string, unknown> = { text: formatTextForAccount(text, account, format), format };
-        if (buttons !== undefined) body.attachments = buttons ? [buttons] : [];
+        const rawMedia = typeof params.media === "string" ? params.media : typeof params.mediaUrl === "string" ? params.mediaUrl : undefined;
+        if (rawMedia !== undefined) {
+          const { resolveMaxMediaAttachment } = await import("../channel.js");
+          const attachment = await resolveMaxMediaAttachment(bot, rawMedia, {
+            mediaReadFile: (ctx as any).mediaReadFile,
+            mediaLocalRoots: (ctx as any).mediaLocalRoots,
+          });
+          body.attachments = buttons === null ? [attachment] : buttons ? [attachment, buttons] : [attachment];
+        } else if (buttons !== undefined) {
+          body.attachments = buttons ? [buttons] : [];
+        }
         await bot.api.editMessage(messageId, body as any);
       } catch (err: any) {
         throw new Error(
