@@ -19,5 +19,5 @@ export type ChatAdmission = {
  * - per-group `enabled: false` switches a single group off;
  * - "open" (default) admits every group.
  */
-export declare function groupChatAdmission(cfg: OpenClawConfig, chatId: string | number): ChatAdmission;
+export declare function groupChatAdmission(cfg: OpenClawConfig, chatId: string | number, accountId?: string): ChatAdmission;
 //# sourceMappingURL=chat-policy.d.ts.map

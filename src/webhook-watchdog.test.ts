@@ -14,17 +14,20 @@ vi.mock("../certs.js", async (importOriginal) => {
   return { ...actual, createMaxScopedFetch: () => fetchSpy as any };
 });
 
-import { startMaxWebhookWatchdog, type ResolvedAccount } from "../channel.js";
+import { startMaxWebhookWatchdog, MAX_WEBHOOK_UPDATE_TYPES, type ResolvedAccount } from "../channel.js";
 
 const account: ResolvedAccount = {
   accountId: "default",
   token: "test-token",
+  tokenSource: "config",
   enabled: true,
   configured: true,
   allowFrom: [],
   dmPolicy: undefined,
   webhookUrl: "https://gw.example.com/max/webhook",
   webhookSecret: "s3cret",
+  transport: "webhook",
+  webhookPath: "/max/webhook",
   apiBaseUrl: "https://platform-api2.max.ru",
   httpProxy: undefined,
 };
@@ -64,7 +67,7 @@ describe("startMaxWebhookWatchdog", () => {
     expect(post!.url).toBe("https://platform-api2.max.ru/subscriptions");
     expect(JSON.parse(post!.init.body)).toEqual({
       url: "https://gw.example.com/max/webhook",
-      update_types: ["message_created", "message_callback", "bot_started", "message_edited"],
+      update_types: [...MAX_WEBHOOK_UPDATE_TYPES],
       secret: "s3cret",
     });
     expect(log.warn).toHaveBeenCalledWith(expect.stringMatching(/missing/));
@@ -98,7 +101,7 @@ describe("startMaxWebhookWatchdog", () => {
     const log = { info: vi.fn(), warn: vi.fn() };
 
     const stop = startMaxWebhookWatchdog({ account, log, intervalMs: 1000 });
-    await vi.advanceTimersByTimeAsync(2000);
+    await vi.advanceTimersByTimeAsync(3000);
     stop();
 
     expect(log.warn).toHaveBeenCalledWith(expect.stringMatching(/watchdog check failed/));

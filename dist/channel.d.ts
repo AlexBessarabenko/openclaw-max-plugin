@@ -1,26 +1,54 @@
 import type { OpenClawConfig } from "openclaw/plugin-sdk/channel-core";
 import type { ChannelMessagingAdapter } from "openclaw/plugin-sdk/core";
 import { Bot } from "@maxhub/max-bot-api-client-ts";
+import { type FetchLike } from "./src/api.js";
 import type { ReplyPayload } from "openclaw/plugin-sdk/reply-payload";
 export declare const MAX_CHANNEL_ID = "max";
 export declare const DEFAULT_ACCOUNT_ID = "default";
 /** MAX Bot API v2 base URL (platform-api.max.ru is deprecated since 2026-07-19). */
 export declare const DEFAULT_API_BASE_URL = "https://platform-api2.max.ru";
+export type ResolvedMaxMarkdownConfig = {
+    tables?: "off" | "bullets" | "code" | "block";
+};
 export type ResolvedAccount = {
     accountId: string | null;
     token: string;
+    tokenSource: "config" | "secret" | "file" | "env" | "none";
     enabled: boolean;
     configured: boolean;
     allowFrom: string[];
     dmPolicy: string | undefined;
+    groupPolicy?: string;
+    groupAllowFrom?: Array<string | number>;
+    groups?: Record<string, any>;
+    requireMention?: boolean;
     webhookUrl: string | undefined;
     webhookSecret: string | undefined;
+    transport: "polling" | "webhook";
+    webhookPath: string;
     apiBaseUrl: string;
     httpProxy: string | undefined;
     /** channels.max.commands — bot command menu (PATCH /me/commands at startup). */
     commands?: unknown;
+    actions?: Record<string, boolean>;
+    markdown?: ResolvedMaxMarkdownConfig;
+    mediaMaxMb?: number;
+    maxEventAgeMinutes?: number;
+    markSeen?: boolean;
+    logInboundPreview?: boolean;
+    notify?: boolean;
+    disableLinkPreview?: boolean;
+    streaming?: boolean | Record<string, unknown>;
+    eventNotifications?: {
+        ownerUserId?: number | string;
+        events?: string[];
+        types?: string[];
+        chats?: Array<string | number>;
+    };
 };
+export declare function listMaxAccountIds(cfg: OpenClawConfig): string[];
 export declare function resolveAccount(cfg: OpenClawConfig, accountId?: string | null): ResolvedAccount;
+export declare function formatMaxOutboundText(text: string, markdown?: ResolvedMaxMarkdownConfig, bot?: Bot | null): string;
 /** Strip routing prefixes ("max:", "max:group:") from a delivery target. */
 export declare function stripMaxTarget(target: string): string;
 /**
@@ -42,11 +70,12 @@ export declare function sendMaxBody(bot: Bot, to: string, body: {
     text?: string;
     attachments?: Array<Record<string, unknown>>;
     link?: {
-        type: "reply";
+        type: "reply" | "forward";
         mid: string;
     };
     format?: "markdown" | "html";
     notify?: boolean;
+    disable_link_preview?: boolean;
 }): Promise<string>;
 /**
  * Target adapter for the `message` tool and `openclaw message send --channel max`.
@@ -118,7 +147,7 @@ export declare function sendMaxMediaGroup(bot: Bot, params: {
  */
 export declare function resolveGroupPolicyWarning(section: any): string | null;
 /** Scoped fetch for direct calls outside bot init (probes, attachment downloads). */
-export declare function getMaxFetch(): (input: any, init?: any) => Promise<any>;
+export declare function getMaxFetch(accountId?: string): FetchLike;
 /**
  * Pairing approval notice, sent after `openclaw pairing approve` (with
  * --notify). The pairing id is a MAX user id — the reply goes through
@@ -147,7 +176,7 @@ export declare function resolveMaxSendOptions(cfg: OpenClawConfig, channelData?:
  * `presentationCapabilities`.
  */
 export declare function canonicalizeMaxPresentationPayload(payload: ReplyPayload): ReplyPayload;
-type InboundUpdateHandler = (update: any, token: string) => Promise<void>;
+type InboundUpdateHandler = (update: any, token: string, accountId?: string) => Promise<void>;
 export declare function setMaxUpdateHandler(handler: InboundUpdateHandler): void;
 /**
  * Run `run` detached from any inherited gateway root-work admission context.
@@ -170,15 +199,23 @@ type MaxProbe = {
     };
 };
 export declare const maxPlugin: import("openclaw/plugin-sdk/channel-core").ChannelPlugin<ResolvedAccount, MaxProbe, unknown, 1>;
-export declare function initializeBot(token: string, apiBaseUrl?: string, httpProxy?: string): Bot;
-export declare function getBot(): Bot | null;
+export declare function initializeBot(token: string, apiBaseUrl?: string, httpProxy?: string, opts?: {
+    accountId?: string;
+    markdown?: ResolvedMaxMarkdownConfig;
+}): Bot;
+export declare function getBot(accountId?: string): Bot | null;
+export declare function resetMaxBotInstancesForTests(): void;
 /**
  * Outbound sends also run outside the gateway lifecycle (e.g. the
  * `openclaw message send` CLI loads the plugin in-process), where
  * `initializeBot` was never called. Fall back to a send-only client built
  * from the configured token; `Bot` only starts polling on `.startPolling()`.
  */
-export declare function ensureBotForOutbound(cfg: OpenClawConfig): Bot;
+export declare function ensureBotForOutbound(cfg: OpenClawConfig, accountId?: string): Bot;
+/** Update types long polling asks for. */
+export declare const MAX_POLL_UPDATE_TYPES: readonly ["message_created", "message_callback", "message_edited", "message_removed", "comment_created", "comment_edited", "comment_removed", "bot_started", "bot_stopped", "bot_added", "bot_removed", "dialog_cleared", "dialog_removed", "chat_title_changed", "user_added", "user_removed", "dialog_muted", "dialog_unmuted"];
+/** Webhook additionally receives admin permission changes (webhook only per MAX schema). */
+export declare const MAX_WEBHOOK_UPDATE_TYPES: readonly ["message_created", "message_callback", "message_edited", "message_removed", "comment_created", "comment_edited", "comment_removed", "bot_started", "bot_stopped", "bot_added", "bot_removed", "dialog_cleared", "dialog_removed", "chat_title_changed", "user_added", "user_removed", "dialog_muted", "dialog_unmuted", "bot_admin_permissions_changed"];
 /**
  * Subscribe the account's webhook URL (POST /subscriptions). Shared by
  * startup and the watchdog re-subscribe path.
@@ -193,6 +230,8 @@ export declare function registerMaxBotCommands(params: {
     commands: unknown;
     apiBaseUrl: string;
     token: string;
+    accountId?: string;
+    fetchImpl?: FetchLike;
     log?: {
         info?: (msg: string) => void;
         warn?: (msg: string) => void;
@@ -219,9 +258,10 @@ export declare function startMaxWebhookWatchdog(params: {
  * window. Here the marker (plus the tail of the dedup list) is persisted only
  * AFTER the whole batch has been handed to the inbound handler. A crash
  * mid-batch replays at most one batch; the persisted dedup ids make the
- * replay a no-op. If any update in the batch failed, the in-memory marker
- * still advances (no poison-message loop) but nothing is persisted, so the
- * failed batch is retried after a restart.
+ * replay a no-op. A failed update is retried up to two more times with a
+ * short backoff (500ms, 1000ms); if it still fails the batch stops, the
+ * marker is NOT advanced and the batch is redelivered by the next poll.
+ * Already handled updates are absorbed by the dedup filter.
  */
 export declare function runPollingLoop(params: {
     bot: Bot;

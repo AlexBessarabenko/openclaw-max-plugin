@@ -93,10 +93,12 @@ describe("runPollingLoop persistent marker", () => {
 
     await runPollingLoop({ bot: bot as any, accountId: "default", token: "t", handler, signal: controller.signal, log });
 
-    // Not persisted, but the in-memory marker advanced (no poison-message loop).
+    // Failed after retries: marker is NOT advanced, so the batch is redelivered
+    // by the next poll; already handled updates are absorbed by dedup.
     expect(fs.existsSync(path.join(stateDir, "max", "polling-default.json"))).toBe(false);
-    expect(calls[1].marker).toBe(77);
-    expect(log.error).toHaveBeenCalledWith(expect.stringMatching(/polling update failed/));
+    expect(calls[1].marker).toBeUndefined();
+    expect(handler.mock.calls.filter(([u]) => u.body.mid === "m-bad")).toHaveLength(3);
+    expect(log.error).toHaveBeenCalledWith(expect.stringMatching(/marker not advanced/));
   });
 
   it("resumes from the persisted marker and absorbs replays via primed dedup", async () => {

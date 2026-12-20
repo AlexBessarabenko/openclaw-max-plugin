@@ -18,11 +18,14 @@ export type ChatAdmission = { admitted: true } | { admitted: false; reason: stri
  * - per-group `enabled: false` switches a single group off;
  * - "open" (default) admits every group.
  */
-export function groupChatAdmission(cfg: OpenClawConfig, chatId: string | number): ChatAdmission {
-  const section = ((cfg.channels as Record<string, any>)?.[MAX_CHANNEL_ID] ?? {}) as Record<
-    string,
-    any
-  >;
+export function groupChatAdmission(
+  cfg: OpenClawConfig,
+  chatId: string | number,
+  accountId: string = "default",
+): ChatAdmission {
+  const top = ((cfg.channels as Record<string, any>)?.[MAX_CHANNEL_ID] ?? {}) as Record<string, any>;
+  const accounts = top.accounts && typeof top.accounts === "object" ? top.accounts : {};
+  const section = (accountId !== "default" && accounts[accountId] ? { ...top, ...accounts[accountId] } : top) as Record<string, any>;
   const groupPolicy: string = section.groupPolicy ?? "open";
   if (groupPolicy === "disabled") return { admitted: false, reason: "groupPolicy=disabled" };
   const groups: Record<string, any> = section.groups ?? {};

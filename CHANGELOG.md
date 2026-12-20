@@ -5,6 +5,101 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-20
+
+Major reliability, security and API-surface release. Several patterns were
+adapted from the MIT-licensed `aspalagin/openclaw-max` and
+`olegbalbekov/openclaw-max` projects (attribution in source headers).
+
+### Added — reliability and security (P0)
+
+- **MAX response validation**: HTTP 200 with `{success:false, code}` is treated
+  as an error (`MaxApiResultError`), every outbound/API path goes through the
+  checked client; error text is sanitized (method+path+status+short `code`/`key`
+  only, no message text or signed URLs).
+- **Idempotency-aware retries**: non-idempotent POSTs (`/messages`, `/answers`,
+  comments) are only retried on a definite 429 with `Retry-After`; GET/PUT/DELETE
+  retry on 429/502/503/504/network errors. No blind POST retry after a timeout.
+- Dependencies: `undici` 8.12.4, `zod` 4.6.7 (fixes published advisories;
+  `npm audit --omit=dev` = 0 vulnerabilities).
+- **SecretRef contract** (`secret-contract-api.ts`): `token`, `botToken`,
+  `webhookSecret`, `httpProxy` at channel and `accounts.<id>` level are declared
+  to the gateway and resolved before startup; `tokenFile` / `webhookSecretFile`
+  read a regular 0600 file (symlinks rejected), `MAX_BOT_TOKEN` env fallback.
+- **Polling**: a failed update is retried 3 times with backoff (500ms/1s); if it
+  still fails the batch stops and the marker is **not** advanced — the batch is
+  redelivered on the next poll and already handled updates are absorbed by dedup.
+- **Webhook durability**: durable update journal written before the HTTP ACK
+  (`~/.openclaw/max/inbox-<account>/`), completion tombstones (24h / 5000 keys),
+  replay of pending updates after restart, ordered per-chat queue with 4 chat
+  lanes and retry on gateway draining.
+- **Consumer lease**: exclusive local IPC lock per bot (and per webhook URL) so
+  two gateways cannot poll the same bot or claim the same callback URL.
+- **Inbound recovery**: incomplete dialog messages are refetched by mid
+  (`GET /messages/{mid}`); `message_created` without a message body (large
+  files) is recovered by timestamp across the 3 most recent admitted dialogs.
+  Chat registry persisted per account (`chats-<account>.json`).
+- **Media safety**: `mediaMaxMb` (default 20 MB) checked against the declared
+  attachment size before downloading; download failures produce a safe marker
+  without signed URLs; filenames sanitized (path traversal, control chars);
+  attachment limit raised to configurable `mediaMaxMb`.
+- **Action gates** `channels.max.actions` (`createActionGate` semantics):
+  `send`, `edit`, `delete`, `pin`, `unpin`, `sticker`, `sendAttachment`,
+  `read`, `forward`, `channel-info`, `member-info`, `role-info`, `permissions`,
+  `list-pins`; `admin` opt-in. `pin:false` blocks pin/unpin and `delivery.pin`
+  on every path (message tool, core delivery, agent replies); `sticker:false`
+  blocks the sticker action.
+- `maxEventAgeMinutes` stale-event filter; `bot_started` deep-link `/start <payload>`.
+- CI workflow (Node 24/26 matrix, typecheck/build/test/check:pack) and
+  `npm run typecheck`, `check:pack` scripts.
+
+### Added — MAX API surface (P1)
+
+- **Comments API** (`comment_created/edited/removed`): inbound comments follow
+  group access rules and run a separate per-post session; replies go under the
+  same post (`POST /messages/{post}/comments`); message tool `read`/`send`/
+  `edit`/`delete` with `threadId` (post mid), text only.
+- **Read actions** via `message(action="read")`: chat history (`GET /messages`),
+  single message, chat info, pins (`list-pins`), bot permissions, members and
+  admins (owner-only); `channel-info`/`member-info`/`role-info`/`permissions`
+  aliases.
+- **Owner-only chat administration**: `channel-edit`, `kick`, `role-add`,
+  `role-remove` with preview + `maxConfirm` hash; disabled unless
+  `actions.admin=true` and `senderIsOwner === true`.
+- **Native forward** `maxForward` with source validation (cross-chat only for
+  owner; no text/media/buttons) and **share cards** `maxShareUrl`.
+- **Message tool `send`**: `maxFormat="html"`, `maxButtons` inline keyboards,
+  media, `replyTo`, `pin`, comments and forwards; editing supports keyboard
+  updates (`maxButtons: []` clears it) and HTML; upload status indicators via
+  `request_geo_location.quick` already supported by the button schema.
+- **Owner event notifications** (`eventNotifications.ownerUserId`, optional
+  `types`/`chats` filter): moderation/admin events (message/comment removed,
+  bot added/removed, admin permission changes, user added/removed) sent as
+  private messages; `bot_admin_permissions_changed` is logged.
+- **`/models` model picker**: `/models` renders an inline keyboard of allowed
+  models; a press answers the callback and re-enters as `/model <id>`.
+- **Multi-account**: `channels.max.accounts.<id>` with inheritance (per-bot
+  token/webhook/transport never inherited), per-account bots, webhook routes
+  `/max/webhook/<id>`, per-account state/journals/leases.
+- `transport: "webhook" | "polling"`, `webhookPath`; `MAX_WEBHOOK_UPDATE_TYPES`
+  (19 types, admin permission changes webhook-only) and 18 polling types.
+- MAX Bot API schema snapshot refreshed to **0.0.34**.
+
+### Added — UX (P2)
+
+- **MAX markdown dialect** (`src/format.ts`): `##`–`######` → `#`, `==x==` →
+  `^^x^^`, `<u>x</u>` → `++x++`, `---` → `───`; tables converted with core
+  `convertMarkdownTables`: narrow (≤36 cols) as aligned code block, wide as
+  bullets; `markdown.tables` mode (`off|bullets|code|block`), declared to core
+  as `bullets`; applied before chunking on every outbound path.
+- **Progress draft** (`streaming: {mode:"progress"}`): core progress compositor
+  renders one status message with tool steps/plan/approvals through the MAX
+  transport, deleted before the final answer (core `createLivePreviewLifecycle`
+  + `createDraftStreamLoop`, 1s throttle).
+- Sanitized MAX API error logging and `code`/`Key` propagation in errors.
+- Tests: API validation/retry, markdown dialect, secret files/multi-account,
+  journal/queue/lease, comments wire format, media filename safety (249 tests).
+
 ## [0.6.2] - 2026-12-20
 
 ### Changed

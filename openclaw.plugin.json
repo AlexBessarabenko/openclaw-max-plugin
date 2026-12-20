@@ -25,7 +25,14 @@
         "type": "object",
         "properties": {
           "token": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object"
+              }
+            ]
           },
           "allowFrom": {
             "type": "array",
@@ -45,7 +52,14 @@
             "type": "string"
           },
           "webhookSecret": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object"
+              }
+            ]
           },
           "apiBaseUrl": {
             "type": "string"
@@ -54,7 +68,28 @@
             "type": "string"
           },
           "streaming": {
-            "type": "boolean"
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "off",
+                      "partial",
+                      "progress",
+                      "block"
+                    ]
+                  },
+                  "progress": {
+                    "type": "object"
+                  }
+                }
+              }
+            ]
           },
           "groupPolicy": {
             "type": "string",
@@ -96,12 +131,174 @@
           "logInboundPreview": {
             "type": "boolean",
             "description": "Log a 50-char preview of inbound message text (default: metadata only)"
+          },
+          "botToken": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object"
+              }
+            ]
+          },
+          "tokenFile": {
+            "type": "string"
+          },
+          "webhookSecretFile": {
+            "type": "string"
+          },
+          "transport": {
+            "type": "string",
+            "enum": [
+              "polling",
+              "webhook"
+            ]
+          },
+          "webhookPath": {
+            "type": "string"
+          },
+          "accounts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object"
+            },
+            "description": "Named MAX accounts: channels.max.accounts.<id>. Inherits top-level settings."
+          },
+          "actions": {
+            "type": "object",
+            "properties": {
+              "send": {
+                "type": "boolean"
+              },
+              "edit": {
+                "type": "boolean"
+              },
+              "delete": {
+                "type": "boolean"
+              },
+              "pin": {
+                "type": "boolean"
+              },
+              "unpin": {
+                "type": "boolean"
+              },
+              "sticker": {
+                "type": "boolean"
+              },
+              "sendAttachment": {
+                "type": "boolean"
+              },
+              "read": {
+                "type": "boolean"
+              },
+              "forward": {
+                "type": "boolean"
+              },
+              "channel-info": {
+                "type": "boolean"
+              },
+              "member-info": {
+                "type": "boolean"
+              },
+              "role-info": {
+                "type": "boolean"
+              },
+              "permissions": {
+                "type": "boolean"
+              },
+              "list-pins": {
+                "type": "boolean"
+              },
+              "admin": {
+                "type": "boolean"
+              }
+            }
+          },
+          "markdown": {
+            "type": "object",
+            "properties": {
+              "tables": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "bullets",
+                  "code",
+                  "block"
+                ]
+              }
+            }
+          },
+          "mediaMaxMb": {
+            "type": "number",
+            "minimum": 1
+          },
+          "maxEventAgeMinutes": {
+            "type": "number",
+            "minimum": 0
+          },
+          "markSeen": {
+            "type": "boolean"
+          },
+          "commands": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "eventNotifications": {
+            "type": "object",
+            "properties": {
+              "ownerUserId": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "types": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "events": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "chats": {
+                "type": "array",
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "number"
+                    }
+                  ]
+                }
+              }
+            }
           }
         }
       },
       "uiHints": {
         "token": {
-          "label": "Bot token",
+          "label": "Bot token (string or SecretRef)",
           "sensitive": true
         },
         "webhookUrl": {
@@ -120,13 +317,47 @@
           "placeholder": "http://user:pass@host:port"
         },
         "streaming": {
-          "label": "Stream replies via message edits (default: on)"
+          "label": "false = off; {mode:'progress'} = live tool progress status"
         },
         "notify": {
           "label": "Notify recipients on outbound messages (default: on). Per-message override: channelData.maxNotify"
         },
         "disableLinkPreview": {
           "label": "Suppress link previews in outbound messages (default: off). Per-message override: channelData.maxDisableLinkPreview"
+        },
+        "botToken": {
+          "label": "Bot token alias (string or SecretRef)",
+          "sensitive": true
+        },
+        "tokenFile": {
+          "label": "File with the bot token (regular file, 0600)"
+        },
+        "webhookSecretFile": {
+          "label": "File with the webhook secret"
+        },
+        "transport": {
+          "label": "Transport: webhook (recommended for production) or long polling"
+        },
+        "webhookPath": {
+          "label": "Local webhook route path (default /max/webhook)"
+        },
+        "actions": {
+          "label": "Enable/disable message-tool actions (actions.admin=true enables owner-only chat management)"
+        },
+        "markdown": {
+          "label": "Markdown tables mode (off|bullets|code|block; default: by width)"
+        },
+        "mediaMaxMb": {
+          "label": "Max inbound media size in MB (default 20)"
+        },
+        "maxEventAgeMinutes": {
+          "label": "Ignore events older than N minutes (0 = off)"
+        },
+        "markSeen": {
+          "label": "Send mark_seen read receipt on inbound messages (default on)"
+        },
+        "eventNotifications": {
+          "label": "Owner notifications for moderation/admin events (ownerUserId required)"
         }
       }
     }

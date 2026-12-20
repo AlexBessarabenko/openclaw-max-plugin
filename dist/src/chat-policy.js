@@ -13,8 +13,10 @@ import { MAX_CHANNEL_ID } from "../channel.js";
  * - per-group `enabled: false` switches a single group off;
  * - "open" (default) admits every group.
  */
-export function groupChatAdmission(cfg, chatId) {
-    const section = (cfg.channels?.[MAX_CHANNEL_ID] ?? {});
+export function groupChatAdmission(cfg, chatId, accountId = "default") {
+    const top = (cfg.channels?.[MAX_CHANNEL_ID] ?? {});
+    const accounts = top.accounts && typeof top.accounts === "object" ? top.accounts : {};
+    const section = (accountId !== "default" && accounts[accountId] ? { ...top, ...accounts[accountId] } : top);
     const groupPolicy = section.groupPolicy ?? "open";
     if (groupPolicy === "disabled")
         return { admitted: false, reason: "groupPolicy=disabled" };

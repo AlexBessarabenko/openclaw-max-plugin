@@ -86,6 +86,6 @@ describe("registerMaxBotCommands", () => {
     fetchSpy.mockImplementation(async () => new Response("bad token", { status: 401 }));
     await expect(
       registerMaxBotCommands({ ...BASE, commands: [{ name: "start" }] }),
-    ).rejects.toThrow(/HTTP 401/);
+    ).rejects.toThrow(/401/);
   });
 });

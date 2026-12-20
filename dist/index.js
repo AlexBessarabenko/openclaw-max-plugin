@@ -1,7 +1,14 @@
 import { timingSafeEqual } from "node:crypto";
 import { defineChannelPluginEntry } from "openclaw/plugin-sdk/channel-core";
 import { createTypingCallbacks } from "openclaw/plugin-sdk/channel-outbound";
-import { getBot, getMaxFetch, maxPlugin, normalizeMaxTarget, runOutsideInheritedRootWork, setMaxUpdateHandler, resolveGroupPolicyWarning, resolveMaxSendOptions, sendMaxMedia, resolveMaxUploadType, DEFAULT_ACCOUNT_ID, MAX_CHANNEL_ID } from "./channel.js";
+import { getBot, getMaxFetch, maxPlugin, normalizeMaxTarget, runOutsideInheritedRootWork, setMaxUpdateHandler, resolveGroupPolicyWarning, resolveMaxSendOptions, sendMaxMedia, resolveMaxUploadType, resolveAccount, listMaxAccountIds, formatMaxOutboundText, DEFAULT_ACCOUNT_ID, MAX_CHANNEL_ID, } from "./channel.js";
+import { maxApiRequest } from "./src/api.js";
+import { openMaxUpdateJournal, maxUpdateKey } from "./src/update-journal.js";
+import { MaxWebhookQueue } from "./src/consumers.js";
+import { sendMaxComment } from "./src/comments.js";
+import { recentMaxDialogs, upsertMaxChat, markMaxChatRemoved } from "./src/chat-registry.js";
+import { safeMaxMediaFilename } from "./src/media-temp.js";
+import { createMaxProgressDraft } from "./src/progress-draft.js";
 import { getAgentScopedMediaLocalRoots } from "openclaw/plugin-sdk/media-runtime";
 import { resolvePayloadKeyboardButtons, toInlineKeyboardAttachment, } from "./src/keyboards.js";
 import { downloadRemoteMedia, MAX_ATTACHMENT_BYTES, MAX_INBOUND_ATTACHMENTS, } from "./src/media-access.js";
@@ -10,7 +17,6 @@ import { isDuplicate } from "./src/dedup.js";
 import { acquireChatSendSlot } from "./src/send-limiter.js";
 import { decodeMaxPresentationCallback } from "./src/presentation.js";
 import { resolveMaxRuntimeControlCallback } from "./src/runtime-controls.js";
-import { alignMarkdownTables } from "./src/markdown-tables.js";
 import { rememberStickerCode } from "./src/stickers.js";
 import { groupChatAdmission } from "./src/chat-policy.js";
 import { resolveDmGroupAccessWithLists } from "openclaw/plugin-sdk/channel-policy";
@@ -39,10 +45,11 @@ function noteOwnDraftMid(mid) {
     ownDraftMids.add(mid);
 }
 /** Normalize a raw MAX update (webhook or polling) into inbound facts. */
-function extractInboundFacts(update) {
+function extractInboundFacts(update, accountId = DEFAULT_ACCOUNT_ID) {
     const type = update?.update_type;
-    if ((type === "message_created" || type === "message_edited") && update.message) {
+    if ((type === "message_created" || type === "message_edited" || type === "comment_created") && update.message) {
         const isEdit = type === "message_edited";
+        const isComment = type === "comment_created";
         const m = update.message;
         const sender = m.sender ?? {};
         const recipient = m.recipient ?? {};
@@ -97,6 +104,7 @@ function extractInboundFacts(update) {
             // suffix keeps the edit from being swallowed by mid dedup.
             const editedTs = m.timestamp ?? update.timestamp ?? Date.now();
             return {
+                accountId,
                 messageId: `${rawMid ?? `${chatId}:${body.seq ?? editedTs}`}_edited_${editedTs}`,
                 text: text ? `[Edited]\n${text}` : "[Edited]",
                 senderId: String(senderId),
@@ -110,17 +118,21 @@ function extractInboundFacts(update) {
                 ...replyToSender,
             };
         }
+        const mid = body.mid ?? m.id ?? `${chatId}:${body.seq ?? m.timestamp ?? Date.now()}`;
+        const postId = isComment && recipient.post_id != null ? String(recipient.post_id) : undefined;
         return {
-            messageId: String(body.mid ?? m.id ?? `${chatId}:${body.seq ?? m.timestamp ?? Date.now()}`),
+            accountId,
+            messageId: isComment ? `comment:${mid}` : String(mid),
             text,
             senderId: String(senderId),
             senderName,
             senderIsBot: Boolean(sender.is_bot),
             chatId: String(chatId),
-            isGroup: (recipient.chat_type ?? m.chat_type ?? "dialog") !== "dialog",
+            isGroup: isComment ? false : (recipient.chat_type ?? m.chat_type ?? "dialog") !== "dialog",
             timestamp: m.timestamp,
-            attachments,
+            attachments: isComment ? undefined : attachments,
             markup,
+            ...(postId ? { commentPostId: postId, commentId: String(mid) } : {}),
             ...replyToSender,
         };
     }
@@ -132,6 +144,7 @@ function extractInboundFacts(update) {
             return null;
         const payload = typeof update.payload === "string" && update.payload ? ` ${update.payload}` : "";
         return {
+            accountId,
             messageId: `bot_started:${chatId}:${update.timestamp ?? Date.now()}`,
             text: `/start${payload}`,
             senderId: String(user.user_id),
@@ -169,6 +182,7 @@ function extractInboundFacts(update) {
         const displayPayload = envelope?.kind === "callback" ? `callback_data: ${envelope.value}` : payload;
         const text = clipped ? `${displayPayload}\n[Button on: "${clipped}"]` : displayPayload;
         return {
+            accountId,
             messageId: `callback:${cb.callback_id}`,
             text,
             senderId: String(user.user_id),
@@ -205,16 +219,112 @@ function attachmentNeedsAuth(url) {
         return false;
     }
 }
-async function downloadAttachment(url, token) {
+async function downloadAttachment(url, token, maxBytes = MAX_ATTACHMENT_BYTES, accountId = DEFAULT_ACCOUNT_ID) {
     const headers = token && attachmentNeedsAuth(url) ? { Authorization: `Bearer ${token}` } : undefined;
     // SSRF-guarded; the size limit is enforced before/while buffering.
     const { buffer } = await downloadRemoteMedia({
         url,
-        fetchImpl: getMaxFetch(),
+        fetchImpl: getMaxFetch(accountId),
         headers,
-        maxBytes: MAX_ATTACHMENT_BYTES,
+        maxBytes,
     });
     return buffer;
+}
+/** Sanitized error text for logs: never leak signed attachment URLs. */
+function sanitizeMaxErrorForLog(err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return msg.replace(/https?:\/\/\S+/gi, "<url>").slice(0, 240);
+}
+function formatMegabytes(bytes) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+function declaredAttachmentSize(att) {
+    const raw = att?.payload?.size ?? att?.size;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+function attachmentDisplayName(att, index) {
+    const raw = att?.payload?.filename ??
+        att?.filename ??
+        (att?.type === "audio" ? "voice.ogg" : `${att?.type ?? "file"}-${index + 1}`);
+    return safeMaxMediaFilename(raw, `file-${index + 1}`);
+}
+/** Refetch an incomplete dialog message; recover a body-less update by timestamp. */
+async function recoverMaxUpdate(api, update, token, accountId) {
+    if (update?.update_type !== "message_created")
+        return;
+    const cfg = api.runtime?.config?.current?.() ?? api.config ?? {};
+    const account = resolveAccount(cfg, accountId);
+    const apiCtx = { fetchImpl: getMaxFetch(accountId), baseUrl: account.apiBaseUrl, token, accountId };
+    const hasContent = (m) => {
+        if (!m)
+            return false;
+        const text = m.body?.text ?? m.text;
+        const attachments = m.body?.attachments ?? m.attachments;
+        const linkContent = m.link?.message;
+        return Boolean((typeof text === "string" && text.trim()) ||
+            (Array.isArray(attachments) && attachments.length > 0) ||
+            (linkContent && (linkContent.text || (Array.isArray(linkContent.attachments) && linkContent.attachments.length > 0))));
+    };
+    const msg = update.message;
+    if (msg) {
+        const mid = msg.body?.mid ?? msg.id;
+        const incomplete = !msg.sender || !hasContent(msg);
+        if (!incomplete || msg.recipient?.chat_type !== "dialog" || mid == null)
+            return;
+        try {
+            const fetched = await maxApiRequest({
+                fetchImpl: apiCtx.fetchImpl,
+                baseUrl: apiCtx.baseUrl,
+                token,
+                method: "GET",
+                path: `/messages/${encodeURIComponent(String(mid))}`,
+            });
+            if (fetched && hasContent(fetched) && fetched.sender) {
+                update.message = fetched;
+                api.logger.info(`[MAX] incomplete message ${mid} refetched by mid`);
+            }
+        }
+        catch (err) {
+            api.logger.warn(`[MAX] incomplete message ${mid} refetch failed: ${sanitizeMaxErrorForLog(err)}`);
+        }
+        return;
+    }
+    // message_created without a message body (large file, forwarded file): MAX
+    // names no chat, only the update timestamp. Search recent admitted dialogs.
+    if (typeof update.timestamp !== "number")
+        return;
+    const dialogs = recentMaxDialogs(accountId, 3);
+    const deadline = Date.now() + 10_000;
+    for (const chatId of dialogs) {
+        const left = deadline - Date.now();
+        if (left <= 0)
+            break;
+        try {
+            const res = await maxApiRequest({
+                fetchImpl: apiCtx.fetchImpl,
+                baseUrl: apiCtx.baseUrl,
+                token,
+                method: "GET",
+                path: "/messages",
+                query: { chat_id: chatId, count: 10 },
+                timeoutMs: Math.min(left, 5000),
+            });
+            const messages = Array.isArray(res?.messages) ? res.messages : [];
+            const found = messages.find((m) => m?.timestamp === update.timestamp &&
+                m?.body?.mid &&
+                m?.sender?.is_bot !== true);
+            if (found) {
+                update.message = found;
+                api.logger.info(`[MAX] body-less message_created recovered by timestamp: ${found.body.mid} in chat ${chatId}`);
+                return;
+            }
+        }
+        catch (err) {
+            api.logger.warn(`[MAX] message recovery lookup in chat ${chatId} failed: ${sanitizeMaxErrorForLog(err)}`);
+        }
+    }
+    api.logger.warn("[MAX] message_created without a message body could not be recovered");
 }
 /**
  * One retry after a short pause absorbs transient network failures (a bare
@@ -281,11 +391,27 @@ async function buildTextAndMedia(api, facts, token) {
     const rt = api.runtime?.channel;
     const media = [];
     let text = facts.text;
+    const factsAccountId = facts.accountId ?? DEFAULT_ACCOUNT_ID;
+    const cfgNow = api.runtime?.config?.current?.() ?? api.config ?? {};
+    const accountNow = resolveAccount(cfgNow, factsAccountId);
+    const mediaLimitMb = accountNow.mediaMaxMb ?? Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024));
+    const mediaLimitBytes = mediaLimitMb * 1024 * 1024;
     const attachments = facts.attachments ?? [];
     if (attachments.length > MAX_INBOUND_ATTACHMENTS) {
         api.logger.warn(`[MAX] message has ${attachments.length} attachments, only the first ${MAX_INBOUND_ATTACHMENTS} are processed`);
     }
-    for (const att of attachments.slice(0, MAX_INBOUND_ATTACHMENTS)) {
+    outer: for (let attIndex = 0; attIndex < Math.min(attachments.length, MAX_INBOUND_ATTACHMENTS); attIndex++) {
+        const att = attachments[attIndex];
+        const safeName = attachmentDisplayName(att, attIndex);
+        const declaredSize = declaredAttachmentSize(att);
+        const downloadable = att?.type === "image" || att?.type === "video" || att?.type === "audio" || att?.type === "file";
+        if (downloadable && declaredSize != null && declaredSize > mediaLimitBytes) {
+            const marker = att.type === "file"
+                ? `[file: ${safeName}, ${formatMegabytes(declaredSize)} — не загружен: превышает лимит ${mediaLimitMb} MB]`
+                : `[${att.type}: ${safeName} — не загружен: превышает лимит ${mediaLimitMb} MB]`;
+            text = text ? `${text}\n${marker}` : marker;
+            continue outer;
+        }
         // Stickers: no downloadable media — cache the code per chat (so the agent
         // can resend it) and surface it to the agent as a text marker.
         if (att?.type === "sticker") {
@@ -361,7 +487,7 @@ async function buildTextAndMedia(api, facts, token) {
                 ? att.transcription.trim()
                 : null;
             try {
-                const buf = await withTransientRetry(() => downloadAttachment(url, att?.payload?.token ?? token));
+                const buf = await withTransientRetry(() => downloadAttachment(url, att?.payload?.token ?? token, mediaLimitBytes, factsAccountId));
                 if (!rt?.media?.saveMediaBuffer) {
                     if (serverTranscript) {
                         text = text ? `${text}\n[Voice]: ${serverTranscript}` : `[Voice]: ${serverTranscript}`;
@@ -374,7 +500,7 @@ async function buildTextAndMedia(api, facts, token) {
                     });
                     continue;
                 }
-                const saved = await rt.media.saveMediaBuffer(buf, audioContentType, "inbound", undefined, att?.payload?.filename);
+                const saved = await rt.media.saveMediaBuffer(buf, audioContentType, "inbound", undefined, safeName);
                 const transcript = serverTranscript ??
                     (await transcribeSavedAudio(api, saved.path, saved.contentType ?? audioContentType));
                 if (transcript) {
@@ -389,8 +515,9 @@ async function buildTextAndMedia(api, facts, token) {
                 });
             }
             catch (err) {
-                api.logger.warn(`[MAX] audio attachment handling failed: ${err.message}`);
-                media.push({ url, contentType: audioContentType, kind: "audio" });
+                api.logger.warn(`[MAX] audio attachment handling failed (${safeName}): ${sanitizeMaxErrorForLog(err)}`);
+                const marker = `[audio: ${safeName} — не загружен: ошибка загрузки]`;
+                text = text ? `${text}\n${marker}` : marker;
             }
             continue;
         }
@@ -399,9 +526,9 @@ async function buildTextAndMedia(api, facts, token) {
             continue;
         const contentType = attachmentContentType(att);
         try {
-            const buf = await downloadAttachment(url, att?.payload?.token ?? token);
+            const buf = await downloadAttachment(url, att?.payload?.token ?? token, mediaLimitBytes, factsAccountId);
             if (rt?.media?.saveMediaBuffer) {
-                const saved = await rt.media.saveMediaBuffer(buf, contentType, "inbound", undefined, att?.payload?.filename);
+                const saved = await rt.media.saveMediaBuffer(buf, contentType, "inbound", undefined, safeName);
                 media.push({ path: saved.path, url: saved.path, contentType: saved.contentType ?? contentType, kind });
             }
             else {
@@ -409,8 +536,10 @@ async function buildTextAndMedia(api, facts, token) {
             }
         }
         catch (err) {
-            api.logger.warn(`[MAX] attachment download failed: ${err.message}`);
-            media.push({ url, contentType, kind });
+            api.logger.warn(`[MAX] ${kind} attachment download failed (${safeName}): ${sanitizeMaxErrorForLog(err)}`);
+            const label = kind === "document" ? "file" : kind;
+            const marker = `[${label}: ${safeName} — не загружен: ошибка загрузки]`;
+            text = text ? `${text}\n${marker}` : marker;
         }
     }
     return { text, media };
@@ -424,14 +553,17 @@ async function runInbound(api, facts, token) {
     }
     const { text, media } = await buildTextAndMedia(api, facts, token);
     const { chatId, senderId, senderName, isGroup } = facts;
+    const inboundAccountId = facts.accountId ?? DEFAULT_ACCOUNT_ID;
+    const currentCfg = api.runtime?.config?.current?.() ?? api.config ?? {};
+    const inboundAccount = resolveAccount(currentCfg, inboundAccountId);
     // Inbound log is metadata-only by default; channels.max.logInboundPreview
     // opts back into a 50-char text preview for debugging.
-    const logInboundPreview = api.runtime?.config?.current?.()?.channels?.[MAX_CHANNEL_ID]?.logInboundPreview === true;
+    const logInboundPreview = inboundAccount.logInboundPreview === true;
     api.logger.info(`[MAX] inbound: chat=${chatId} type=${isGroup ? "group" : "direct"} from=${senderId}` +
         (logInboundPreview ? ` preview="${text.substring(0, 50)}"` : ` chars=${text.length}`));
     await rt.inbound.run({
         channel: MAX_CHANNEL_ID,
-        accountId: DEFAULT_ACCOUNT_ID,
+        accountId: inboundAccountId,
         raw: facts,
         adapter: {
             ingest: (raw) => ({
@@ -448,7 +580,7 @@ async function runInbound(api, facts, token) {
                 const route = rt.routing.resolveAgentRoute({
                     cfg,
                     channel: MAX_CHANNEL_ID,
-                    accountId: DEFAULT_ACCOUNT_ID,
+                    accountId: inboundAccountId,
                     peer: { kind: isGroup ? "group" : "direct", id: isGroup ? chatId : senderId },
                 });
                 // Default-route DMs get per-peer sessions instead of collapsing into
@@ -458,16 +590,19 @@ async function runInbound(api, facts, token) {
                     sessionKey = rt.routing.buildAgentSessionKey({
                         agentId: route.agentId,
                         channel: MAX_CHANNEL_ID,
-                        accountId: route.accountId,
+                        accountId: inboundAccountId,
                         peer: { kind: "direct", id: senderId },
                         dmScope: "per-account-channel-peer",
                         identityLinks: cfg.session?.identityLinks,
                     });
                 }
                 const storePath = rt.session.resolveStorePath(cfg.session?.store, { agentId: route.agentId });
+                const commentSessionSuffix = facts.commentPostId ? `:comment:${chatId}:${facts.commentPostId}` : "";
+                if (commentSessionSuffix)
+                    sessionKey = `${sessionKey}${commentSessionSuffix}`;
                 const ctxPayload = rt.inbound.buildContext({
                     channel: MAX_CHANNEL_ID,
-                    accountId: route.accountId,
+                    accountId: inboundAccountId,
                     provider: "max",
                     surface: "max",
                     messageId: facts.messageId,
@@ -493,7 +628,15 @@ async function runInbound(api, facts, token) {
                         bodyForAgent: text,
                         commandBody: text,
                     },
-                    access: { commands: { authorized: false, useAccessGroups: false, allowTextCommands: true } },
+                    access: {
+                        commands: {
+                            authorized: resolveAccount(cfg, inboundAccountId).allowFrom
+                                .map((id) => normalizeMaxTarget(String(id)).replace(/^user:/i, ""))
+                                .includes(String(senderId)),
+                            useAccessGroups: false,
+                            allowTextCommands: true,
+                        },
+                    },
                     media: media.length > 0 ? media : undefined,
                 });
                 // mark_seen once per inbound message (channels.max.markSeen, default
@@ -501,10 +644,10 @@ async function runInbound(api, facts, token) {
                 // first typing tick; the typing keepalive must not repeat it.
                 let markSeenSent = false;
                 const sendTyping = async () => {
-                    const bot = getBot();
+                    const bot = getBot(inboundAccountId);
                     // sendAction needs a real chat id — no chat exists on the user-target path
-                    if (bot && replyUserId == null) {
-                        if (!markSeenSent && cfg.channels?.[MAX_CHANNEL_ID]?.markSeen !== false) {
+                    if (bot && replyUserId == null && !facts.commentPostId) {
+                        if (!markSeenSent && accountMarkSeen !== false) {
                             markSeenSent = true;
                             bot.api.sendAction(Number(chatId), "mark_seen").catch(() => { });
                         }
@@ -517,15 +660,30 @@ async function runInbound(api, facts, token) {
                     ? Number(facts.replyTarget.replace(/^max:user:/i, ""))
                     : null;
                 const sendReplyMessage = (bot, text, extra) => {
-                    // MAX markdown has no table syntax — align pipe tables to monospace.
+                    if (facts.commentPostId) {
+                        const format = extra?.format === "html" ? "html" : "markdown";
+                        return sendMaxComment({
+                            fetchImpl: getMaxFetch(inboundAccountId),
+                            apiBaseUrl: resolveAccount(cfg, inboundAccountId).apiBaseUrl,
+                            token,
+                            disableLinkPreview: resolveAccount(cfg, inboundAccountId).disableLinkPreview,
+                        }, facts.commentPostId, text, { format }).then((mid) => ({ message: { body: { mid } } }));
+                    }
                     if (extra?.format === "markdown")
-                        text = alignMarkdownTables(text);
+                        text = formatMaxOutboundText(text, resolveAccount(cfg, inboundAccountId).markdown, bot);
                     return replyUserId != null
                         ? acquireChatSendSlot(`user:${replyUserId}`).then(() => bot.api.sendMessageToUser(replyUserId, text, extra))
                         : acquireChatSendSlot(`chat:${chatId}`).then(() => bot.api.sendMessageToChat(Number(chatId), text, extra));
                 };
                 // --- Draft streaming: cumulative partial replies edit one draft message ---
-                const streamingEnabled = cfg.channels?.[MAX_CHANNEL_ID]?.streaming !== false;
+                const accountMarkSeen = resolveAccount(cfg, inboundAccountId).markSeen;
+                const streamingSetting = resolveAccount(cfg, inboundAccountId).streaming;
+                const progressMode = !facts.commentPostId &&
+                    Boolean(streamingSetting && typeof streamingSetting === "object" && streamingSetting.mode === "progress");
+                const streamingEnabled = !facts.commentPostId &&
+                    !progressMode &&
+                    streamingSetting !== false &&
+                    !(streamingSetting && typeof streamingSetting === "object" && streamingSetting.mode === "off");
                 const ttsAuto = String(cfg?.tts?.auto ?? cfg?.messages?.tts?.auto ?? "").toLowerCase();
                 const ttsRepliesOn = ttsAuto !== "" && ttsAuto !== "off";
                 // When the reply will be spoken, a streaming draft is pure flicker —
@@ -548,12 +706,12 @@ async function runInbound(api, facts, token) {
                 };
                 const editDraft = (text, final, attachments) => {
                     draft.chain = draft.chain.then(async () => {
-                        const bot = getBot();
+                        const bot = getBot(inboundAccountId);
                         if (!bot || !draft.mid)
                             return;
                         try {
                             await bot.api.editMessage(draft.mid, {
-                                text: alignMarkdownTables(text),
+                                text: formatMaxOutboundText(text, resolveAccount(cfg, inboundAccountId).markdown, bot),
                                 format: "markdown",
                                 ...(attachments ? { attachments } : {}),
                             });
@@ -577,12 +735,12 @@ async function runInbound(api, facts, token) {
                     return draft.chain;
                 };
                 const onPartialReply = async (payload) => {
-                    if (!streamingEnabled || voiceTurnExpected)
+                    if (progressMode || !streamingEnabled || voiceTurnExpected)
                         return false;
                     const text = typeof payload?.text === "string" ? payload.text : "";
                     if (!text.trim())
                         return false;
-                    const bot = getBot();
+                    const bot = getBot(inboundAccountId);
                     if (!bot)
                         return false;
                     draft.accumulated = text;
@@ -604,9 +762,31 @@ async function runInbound(api, facts, token) {
                     await editDraft(preview, false);
                     return true;
                 };
+                const topSection = cfg?.channels?.[MAX_CHANNEL_ID] ?? {};
+                const namedSection = inboundAccountId !== DEFAULT_ACCOUNT_ID
+                    ? (topSection?.accounts?.[inboundAccountId] ?? {})
+                    : {};
+                const rawAccountSection = { ...topSection, ...namedSection };
+                const progress = progressMode && replyUserId == null && !facts.commentPostId
+                    ? createMaxProgressDraft({
+                        bot: getBot(inboundAccountId),
+                        chatId: String(chatId),
+                        sendChatId: Number(chatId),
+                        accountId: inboundAccountId,
+                        entry: rawAccountSection,
+                        log: api.logger,
+                    })
+                    : null;
+                let progressClosed = false;
+                const closeProgress = async (failed = false) => {
+                    if (!progress || progressClosed)
+                        return;
+                    progressClosed = true;
+                    await progress.close({ failed }).catch(() => { });
+                };
                 return {
                     channel: MAX_CHANNEL_ID,
-                    accountId: route.accountId,
+                    accountId: inboundAccountId,
                     routeSessionKey: sessionKey,
                     storePath,
                     ctxPayload,
@@ -620,182 +800,193 @@ async function runInbound(api, facts, token) {
                         },
                         onRecordError: (err) => api.logger.warn(`[MAX] session record failed: ${err?.message ?? err}`),
                     },
-                    runDispatch: () => rt.reply.dispatchReplyWithBufferedBlockDispatcher({
-                        ctx: ctxPayload,
-                        cfg,
-                        dispatcherOptions: {
-                            typingCallbacks: createTypingCallbacks({
-                                start: sendTyping,
-                                onStartError: () => {
-                                    // typing is best-effort
-                                },
-                                keepaliveIntervalMs: 4000,
-                                maxDurationMs: 120000,
-                            }),
-                            deliver: async (payload) => {
-                                const bot = getBot();
-                                const out = typeof payload?.text === "string" ? payload.text : "";
-                                if (!bot)
-                                    return undefined;
-                                // Inline keyboard: explicit channelData.maxInlineKeyboard
-                                // wins; otherwise portable `interactive` / `presentation`
-                                // buttons blocks are mapped onto MAX rows. It is attached
-                                // only to the final authoritative message — never to
-                                // streaming draft edits.
-                                let keyboardButtons = null;
-                                try {
-                                    keyboardButtons = resolvePayloadKeyboardButtons(payload);
-                                }
-                                catch (err) {
-                                    api.logger.warn(`[MAX] invalid inline keyboard, sending without keyboard: ${err?.message ?? err}`);
-                                }
-                                const keyboardAttachment = keyboardButtons
-                                    ? toInlineKeyboardAttachment(keyboardButtons)
-                                    : undefined;
-                                // Per-message send options: channelData.maxNotify /
-                                // maxDisableLinkPreview override the channel config defaults.
-                                const sendOpts = resolveMaxSendOptions(cfg, payload?.channelData);
-                                // Reply-path media (TTS audio, tool attachments): payloads may
-                                // carry mediaUrl/mediaUrls (media-store paths or URLs). The
-                                // text is delivered separately, so media goes without a
-                                // caption; a media-only payload skips the text path entirely.
-                                const mediaUrls = [
-                                    ...new Set([payload?.mediaUrl, ...(Array.isArray(payload?.mediaUrls) ? payload.mediaUrls : [])]
-                                        .filter((u) => typeof u === "string" && Boolean(u.trim()))
-                                        .map((u) => u.trim())),
-                                ];
-                                // Voice (TTS) payloads are delivered as audio only: MAX
-                                // renders an auto-transcript under voice messages, so a text
-                                // copy would duplicate the reply. At most one audio goes out
-                                // per turn: the tts tool result and the auto-TTS supplement
-                                // otherwise deliver the same spoken reply twice — and the
-                                // tool copy can arrive on a payload WITHOUT the voice
-                                // markers, so the dedup must not rely on them. When the
-                                // agent has TTS replies enabled (messages.tts.auto != off),
-                                // ANY audio on the reply path is treated as the spoken
-                                // reply: no separate text bubble, no leftover streaming
-                                // draft. Without audio (TTS failed) text is the fallback.
-                                const isAudioMedia = (u) => resolveMaxUploadType(u.split("?")[0].split("#")[0].split("/").pop()) === "audio";
-                                const isVoicePayload = payload?.audioAsVoice === true || typeof payload?.spokenText === "string";
-                                let sendText = true;
-                                let deliverMediaUrls = mediaUrls;
-                                {
-                                    const audio = mediaUrls.filter(isAudioMedia);
-                                    const rest = mediaUrls.filter((u) => !isAudioMedia(u));
-                                    if (audio.length > 0) {
-                                        const voiceTurn = isVoicePayload || ttsRepliesOn;
-                                        if (turnAudioSent) {
-                                            api.logger.info("[MAX] duplicate reply audio skipped (audio already sent this turn)");
-                                            deliverMediaUrls = rest;
-                                            if (voiceTurn)
-                                                sendText = false;
-                                        }
-                                        else if (voiceTurn) {
-                                            if (audio.length > 1) {
-                                                api.logger.info("[MAX] extra TTS audio attachments skipped in one delivery");
-                                            }
-                                            deliverMediaUrls = [audio[0], ...rest];
-                                            sendText = false;
-                                        }
-                                    }
-                                }
-                                const includesAudio = deliverMediaUrls.some(isAudioMedia);
-                                const sendReplyMedia = async () => {
-                                    const ids = [];
-                                    const to = replyUserId != null ? `user:${replyUserId}` : String(chatId);
-                                    for (const mediaUrl of deliverMediaUrls) {
+                    runDispatch: async () => {
+                        try {
+                            return await rt.reply.dispatchReplyWithBufferedBlockDispatcher({
+                                ctx: ctxPayload,
+                                cfg,
+                                dispatcherOptions: {
+                                    typingCallbacks: createTypingCallbacks({
+                                        start: sendTyping,
+                                        onStartError: () => {
+                                            // typing is best-effort
+                                        },
+                                        keepaliveIntervalMs: 4000,
+                                        maxDurationMs: 120000,
+                                    }),
+                                    deliver: async (payload) => {
+                                        await closeProgress(payload?.isError === true);
+                                        const bot = getBot(inboundAccountId);
+                                        const out = typeof payload?.text === "string" ? payload.text : "";
+                                        if (!bot)
+                                            return undefined;
+                                        // Inline keyboard: explicit channelData.maxInlineKeyboard
+                                        // wins; otherwise portable `interactive` / `presentation`
+                                        // buttons blocks are mapped onto MAX rows. It is attached
+                                        // only to the final authoritative message — never to
+                                        // streaming draft edits.
+                                        let keyboardButtons = null;
                                         try {
-                                            const mid = await sendMaxMedia(bot, {
-                                                to,
-                                                text: "",
-                                                mediaUrl,
-                                                mediaLocalRoots: getAgentScopedMediaLocalRoots(cfg),
-                                                extra: sendOpts,
-                                            });
-                                            if (mid)
-                                                ids.push(mid);
+                                            keyboardButtons = resolvePayloadKeyboardButtons(payload);
                                         }
                                         catch (err) {
-                                            api.logger.warn(`[MAX] reply media send failed: ${err?.message ?? err}`);
+                                            api.logger.warn(`[MAX] invalid inline keyboard, sending without keyboard: ${err?.message ?? err}`);
                                         }
-                                    }
-                                    if (ids.length > 0 && includesAudio)
-                                        turnAudioSent = true;
-                                    return ids;
-                                };
-                                if (draft.mid && !sendText) {
-                                    // Voice-only reply: drop the streaming draft, the audio
-                                    // says it all.
-                                    try {
-                                        await bot.api.deleteMessage(draft.mid);
-                                    }
-                                    catch {
-                                        // best-effort cleanup
-                                    }
-                                    const messageIds = await sendReplyMedia();
-                                    return messageIds.length > 0 ? { messageIds } : undefined;
-                                }
-                                if (draft.mid) {
-                                    // The draft exists: edit it into the authoritative final text
-                                    // (no cursor), then send any overflow chunks as new messages.
-                                    // The keyboard rides on the final edit of the draft message.
-                                    const finalText = out.trim() ? out : draft.accumulated;
-                                    const chunks = chunkText(finalText, MAX_TEXT_LIMIT);
-                                    await editDraft(chunks[0] ?? "", true, keyboardAttachment ? [keyboardAttachment] : undefined);
-                                    const messageIds = [draft.mid];
-                                    for (const chunk of chunks.slice(1)) {
-                                        let sent;
-                                        try {
-                                            sent = await sendReplyMessage(bot, chunk, { format: "markdown", ...sendOpts });
+                                        const keyboardAttachment = keyboardButtons
+                                            ? toInlineKeyboardAttachment(keyboardButtons)
+                                            : undefined;
+                                        // Per-message send options: channelData.maxNotify /
+                                        // maxDisableLinkPreview override the channel config defaults.
+                                        const sendOpts = resolveMaxSendOptions(cfg, payload?.channelData);
+                                        // Reply-path media (TTS audio, tool attachments): payloads may
+                                        // carry mediaUrl/mediaUrls (media-store paths or URLs). The
+                                        // text is delivered separately, so media goes without a
+                                        // caption; a media-only payload skips the text path entirely.
+                                        const mediaUrls = [
+                                            ...new Set([payload?.mediaUrl, ...(Array.isArray(payload?.mediaUrls) ? payload.mediaUrls : [])]
+                                                .filter((u) => typeof u === "string" && Boolean(u.trim()))
+                                                .map((u) => u.trim())),
+                                        ];
+                                        // Voice (TTS) payloads are delivered as audio only: MAX
+                                        // renders an auto-transcript under voice messages, so a text
+                                        // copy would duplicate the reply. At most one audio goes out
+                                        // per turn: the tts tool result and the auto-TTS supplement
+                                        // otherwise deliver the same spoken reply twice — and the
+                                        // tool copy can arrive on a payload WITHOUT the voice
+                                        // markers, so the dedup must not rely on them. When the
+                                        // agent has TTS replies enabled (messages.tts.auto != off),
+                                        // ANY audio on the reply path is treated as the spoken
+                                        // reply: no separate text bubble, no leftover streaming
+                                        // draft. Without audio (TTS failed) text is the fallback.
+                                        const isAudioMedia = (u) => resolveMaxUploadType(u.split("?")[0].split("#")[0].split("/").pop()) === "audio";
+                                        const isVoicePayload = payload?.audioAsVoice === true || typeof payload?.spokenText === "string";
+                                        let sendText = true;
+                                        let deliverMediaUrls = mediaUrls;
+                                        {
+                                            const audio = mediaUrls.filter(isAudioMedia);
+                                            const rest = mediaUrls.filter((u) => !isAudioMedia(u));
+                                            if (audio.length > 0) {
+                                                const voiceTurn = isVoicePayload || ttsRepliesOn;
+                                                if (turnAudioSent) {
+                                                    api.logger.info("[MAX] duplicate reply audio skipped (audio already sent this turn)");
+                                                    deliverMediaUrls = rest;
+                                                    if (voiceTurn)
+                                                        sendText = false;
+                                                }
+                                                else if (voiceTurn) {
+                                                    if (audio.length > 1) {
+                                                        api.logger.info("[MAX] extra TTS audio attachments skipped in one delivery");
+                                                    }
+                                                    deliverMediaUrls = [audio[0], ...rest];
+                                                    sendText = false;
+                                                }
+                                            }
                                         }
-                                        catch {
-                                            sent = await sendReplyMessage(bot, chunk, { ...sendOpts });
+                                        const includesAudio = deliverMediaUrls.some(isAudioMedia);
+                                        const sendReplyMedia = async () => {
+                                            if (facts.commentPostId)
+                                                return [];
+                                            const ids = [];
+                                            const to = replyUserId != null ? `user:${replyUserId}` : String(chatId);
+                                            for (const mediaUrl of deliverMediaUrls) {
+                                                try {
+                                                    const mid = await sendMaxMedia(bot, {
+                                                        to,
+                                                        text: "",
+                                                        mediaUrl,
+                                                        mediaLocalRoots: getAgentScopedMediaLocalRoots(cfg),
+                                                        extra: sendOpts,
+                                                    });
+                                                    if (mid)
+                                                        ids.push(mid);
+                                                }
+                                                catch (err) {
+                                                    api.logger.warn(`[MAX] reply media send failed: ${err?.message ?? err}`);
+                                                }
+                                            }
+                                            if (ids.length > 0 && includesAudio)
+                                                turnAudioSent = true;
+                                            return ids;
+                                        };
+                                        if (draft.mid && !sendText) {
+                                            // Voice-only reply: drop the streaming draft, the audio
+                                            // says it all.
+                                            try {
+                                                await bot.api.deleteMessage(draft.mid);
+                                            }
+                                            catch {
+                                                // best-effort cleanup
+                                            }
+                                            const messageIds = await sendReplyMedia();
+                                            return messageIds.length > 0 ? { messageIds } : undefined;
                                         }
-                                        const mid = extractMid(sent);
-                                        if (mid)
-                                            messageIds.push(mid);
-                                    }
-                                    messageIds.push(...(await sendReplyMedia()));
-                                    return { messageIds };
-                                }
-                                if ((!sendText || !out.trim()) && deliverMediaUrls.length === 0)
-                                    return undefined;
-                                const messageIds = [];
-                                if (sendText && out.trim()) {
-                                    const chunks = chunkText(out, MAX_TEXT_LIMIT);
-                                    for (let i = 0; i < chunks.length; i++) {
-                                        const chunk = chunks[i];
-                                        // Keyboard goes on the last chunk — the final message.
-                                        const attachments = i === chunks.length - 1 && keyboardAttachment ? [keyboardAttachment] : undefined;
-                                        let sent;
-                                        try {
-                                            sent = await sendReplyMessage(bot, chunk, {
-                                                format: "markdown",
-                                                ...sendOpts,
-                                                ...(attachments ? { attachments } : {}),
-                                            });
+                                        if (draft.mid) {
+                                            // The draft exists: edit it into the authoritative final text
+                                            // (no cursor), then send any overflow chunks as new messages.
+                                            // The keyboard rides on the final edit of the draft message.
+                                            const finalText = out.trim() ? out : draft.accumulated;
+                                            const chunks = chunkText(finalText, MAX_TEXT_LIMIT);
+                                            await editDraft(chunks[0] ?? "", true, keyboardAttachment ? [keyboardAttachment] : undefined);
+                                            const messageIds = [draft.mid];
+                                            for (const chunk of chunks.slice(1)) {
+                                                let sent;
+                                                try {
+                                                    sent = await sendReplyMessage(bot, chunk, { format: "markdown", ...sendOpts });
+                                                }
+                                                catch {
+                                                    sent = await sendReplyMessage(bot, chunk, { ...sendOpts });
+                                                }
+                                                const mid = extractMid(sent);
+                                                if (mid)
+                                                    messageIds.push(mid);
+                                            }
+                                            messageIds.push(...(await sendReplyMedia()));
+                                            return { messageIds };
                                         }
-                                        catch {
-                                            // invalid markdown must not lose the reply
-                                            sent = await sendReplyMessage(bot, chunk, {
-                                                ...sendOpts,
-                                                ...(attachments ? { attachments } : {}),
-                                            });
+                                        if ((!sendText || !out.trim()) && deliverMediaUrls.length === 0)
+                                            return undefined;
+                                        const messageIds = [];
+                                        if (sendText && out.trim()) {
+                                            const formattedOut = formatMaxOutboundText(out, resolveAccount(cfg, inboundAccountId).markdown, bot);
+                                            const chunks = chunkText(formattedOut, MAX_TEXT_LIMIT);
+                                            for (let i = 0; i < chunks.length; i++) {
+                                                const chunk = chunks[i];
+                                                // Keyboard goes on the last chunk — the final message.
+                                                const attachments = i === chunks.length - 1 && keyboardAttachment ? [keyboardAttachment] : undefined;
+                                                let sent;
+                                                try {
+                                                    sent = await sendReplyMessage(bot, chunk, {
+                                                        format: "markdown",
+                                                        ...sendOpts,
+                                                        ...(attachments ? { attachments } : {}),
+                                                    });
+                                                }
+                                                catch {
+                                                    // invalid markdown must not lose the reply
+                                                    sent = await sendReplyMessage(bot, chunk, {
+                                                        ...sendOpts,
+                                                        ...(attachments ? { attachments } : {}),
+                                                    });
+                                                }
+                                                const mid = extractMid(sent);
+                                                if (mid)
+                                                    messageIds.push(mid);
+                                            }
                                         }
-                                        const mid = extractMid(sent);
-                                        if (mid)
-                                            messageIds.push(mid);
-                                    }
-                                }
-                                messageIds.push(...(await sendReplyMedia()));
-                                return messageIds.length > 0 ? { messageIds } : undefined;
-                            },
-                            onError: (err) => {
-                                api.logger.error(`[MAX] reply dispatch error: ${err?.message ?? err}`);
-                            },
-                        },
-                        replyOptions: { onPartialReply },
-                    }),
+                                        messageIds.push(...(await sendReplyMedia()));
+                                        return messageIds.length > 0 ? { messageIds } : undefined;
+                                    },
+                                    onError: (err) => {
+                                        api.logger.error(`[MAX] reply dispatch error: ${err?.message ?? err}`);
+                                    },
+                                },
+                                replyOptions: { ...(progress?.replyOptions ?? {}), onPartialReply },
+                            });
+                        }
+                        finally {
+                            await closeProgress();
+                        }
+                    },
                 };
             },
         },
@@ -808,13 +999,13 @@ async function runInbound(api, facts, token) {
  * onto the SDK vocabulary: "closed" → "disabled"; unset → "allowlist"
  * (matches the security.dm defaultPolicy the plugin reports to core).
  */
-async function checkDmAccess(api, facts) {
+async function checkDmAccess(api, facts, accountId) {
     if (facts.isGroup)
         return true;
     const rt = api.runtime;
     const cfg = rt?.config?.current?.() ?? api.config ?? {};
-    const section = cfg?.channels?.[MAX_CHANNEL_ID] ?? {};
-    const rawPolicy = section.dmPolicy ?? "allowlist";
+    const account = resolveAccount(cfg, accountId);
+    const rawPolicy = account.dmPolicy ?? "allowlist";
     const dmPolicy = rawPolicy === "closed" ? "disabled" : rawPolicy;
     if (dmPolicy === "open")
         return true;
@@ -823,7 +1014,7 @@ async function checkDmAccess(api, facts) {
         storeAllowFrom =
             (await rt?.channel?.pairing?.readAllowFromStore?.({
                 channel: MAX_CHANNEL_ID,
-                accountId: DEFAULT_ACCOUNT_ID,
+                accountId,
             })) ?? [];
     }
     catch (err) {
@@ -832,7 +1023,7 @@ async function checkDmAccess(api, facts) {
     const { decision, reason } = resolveDmGroupAccessWithLists({
         isGroup: false,
         dmPolicy,
-        allowFrom: section.allowFrom ?? [],
+        allowFrom: account.allowFrom ?? [],
         storeAllowFrom,
         isSenderAllowed: (allowFrom) => allowFrom.some((entry) => normalizeMaxTarget(String(entry)).replace(/^user:/i, "") === String(facts.senderId)),
     });
@@ -844,9 +1035,9 @@ async function checkDmAccess(api, facts) {
             const pairing = createChannelPairingController({
                 core: rt,
                 channel: MAX_CHANNEL_ID,
-                accountId: DEFAULT_ACCOUNT_ID,
+                accountId,
             });
-            const bot = getBot();
+            const bot = getBot(accountId);
             await pairing.issueChallenge({
                 senderId: String(facts.senderId),
                 senderIdLine: `maxUserId: ${facts.senderId}`,
@@ -872,22 +1063,33 @@ function escapeRegExp(s) {
  * Fetched lazily via getBot() on first use — through the exported getter so
  * tests and re-initialization both see the current bot.
  */
-let botIdentity = null;
-let botIdentityPromise = null;
-async function ensureBotIdentity() {
-    if (botIdentity)
-        return botIdentity;
-    botIdentityPromise ??= (async () => {
-        try {
-            const me = await getBot()?.api.getMyInfo();
-            botIdentity = { userId: me?.user_id, username: me?.username };
-        }
-        catch {
-            botIdentity = {};
-        }
-        return botIdentity;
-    })();
-    return botIdentityPromise;
+const botIdentities = new Map();
+const botIdentityPromises = new Map();
+export function resetMaxBotIdentityForTests() {
+    botIdentities.clear();
+    botIdentityPromises.clear();
+}
+async function ensureBotIdentity(accountId = DEFAULT_ACCOUNT_ID) {
+    const cached = botIdentities.get(accountId);
+    if (cached)
+        return cached;
+    let pending = botIdentityPromises.get(accountId);
+    if (!pending) {
+        pending = (async () => {
+            try {
+                const me = await getBot(accountId)?.api.getMyInfo();
+                const identity = { userId: me?.user_id, username: me?.username };
+                botIdentities.set(accountId, identity);
+                return identity;
+            }
+            catch {
+                botIdentities.set(accountId, {});
+                return {};
+            }
+        })();
+        botIdentityPromises.set(accountId, pending);
+    }
+    return pending;
 }
 /**
  * Group access gate — runs BEFORE any attachment download or disk write (same
@@ -903,17 +1105,23 @@ async function ensureBotIdentity() {
  *   (message_callback) are interactions with the bot's own message and always
  *   count as a mention.
  */
-async function checkGroupAccess(api, facts) {
+async function checkGroupAccess(api, facts, accountId) {
     if (!facts.isGroup)
         return true;
     const rt = api.runtime;
     const cfg = rt?.config?.current?.() ?? api.config ?? {};
-    const section = cfg?.channels?.[MAX_CHANNEL_ID] ?? {};
+    const account = resolveAccount(cfg, accountId);
+    const section = {
+        groupPolicy: account.groupPolicy,
+        groups: account.groups ?? {},
+        groupAllowFrom: account.groupAllowFrom ?? [],
+        requireMention: account.requireMention,
+    };
     const drop = (reason) => {
         api.logger.info(`[MAX] group message dropped: ${reason} (chat=${facts.chatId})`);
         return false;
     };
-    const admission = groupChatAdmission(cfg, facts.chatId);
+    const admission = groupChatAdmission(cfg, facts.chatId, accountId);
     if (!admission.admitted)
         return drop(admission.reason);
     const groupPolicy = section.groupPolicy ?? "open";
@@ -940,7 +1148,7 @@ async function checkGroupAccess(api, facts) {
     // Reply to one of the bot's messages counts as a mention (Telegram-style).
     if (facts.replyToSenderIsBot)
         return true;
-    const identity = await ensureBotIdentity();
+    const identity = await ensureBotIdentity(accountId);
     if (facts.replyToSenderId &&
         identity.userId != null &&
         facts.replyToSenderId === String(identity.userId)) {
@@ -966,33 +1174,33 @@ async function checkGroupAccess(api, facts) {
     return drop("bot not mentioned (requireMention)");
 }
 /**
- * Update types defined by the MAX API schema that this channel deliberately
- * does not handle (chat-administration and comment-thread events). Anything
- * not in this list and not handled is an unknown type worth a debug note.
+ * Update types defined by the MAX API schema that are consumed by the
+ * event-notification/registry layer (not by the agent pipeline).
  */
 export const MAX_IGNORED_UPDATE_TYPES = [
+    "bot_stopped",
+    "user_added",
+    "user_removed",
+    "dialog_cleared",
+    "dialog_muted",
+    "dialog_unmuted",
+];
+/** Update types this channel handles. */
+export const MAX_HANDLED_UPDATE_TYPES = [
+    "message_created",
+    "message_edited",
+    "message_callback",
+    "bot_started",
     "message_removed",
     "comment_created",
     "comment_edited",
     "comment_removed",
     "bot_added",
     "bot_removed",
-    "user_added",
-    "user_removed",
-    "bot_started",
-    "bot_stopped",
-    "dialog_cleared",
-    "dialog_removed",
-    "dialog_muted",
-    "dialog_unmuted",
     "chat_title_changed",
     "bot_admin_permissions_changed",
-];
-/** Update types this channel processes in extractInboundFacts. */
-export const MAX_HANDLED_UPDATE_TYPES = [
-    "message_created",
-    "message_edited",
-    "message_callback",
+    "dialog_removed",
+    ...MAX_IGNORED_UPDATE_TYPES,
 ];
 const loggedIgnoredUpdateTypes = new Set();
 /** One debug note per update type per process — never the update payload. */
@@ -1002,20 +1210,218 @@ function noteIgnoredUpdateType(api, type) {
     loggedIgnoredUpdateTypes.add(type);
     api.logger.debug?.(`[MAX] ignored update type: ${type}`);
 }
+const MAX_MODERATION_EVENTS = new Set([
+    "message_removed",
+    "comment_removed",
+    "bot_removed",
+    "bot_stopped",
+    "dialog_removed",
+    "dialog_cleared",
+    "user_removed",
+    "bot_admin_permissions_changed",
+]);
+/** Send a private owner notification (eventNotifications, off by default). */
+async function notifyMaxOwner(api, account, accountId, eventType, chatId, text) {
+    const ev = account.eventNotifications;
+    if (!ev || ev.ownerUserId == null)
+        return;
+    const types = Array.isArray(ev.types) ? ev.types : Array.isArray(ev.events) ? ev.events : undefined;
+    if (types && !types.includes(eventType) && !types.includes("*"))
+        return;
+    if (Array.isArray(ev.chats) && ev.chats.length > 0 && (!chatId || !ev.chats.map(String).includes(chatId)))
+        return;
+    const owner = Number(String(ev.ownerUserId).replace(/^user:/i, ""));
+    if (!Number.isFinite(owner))
+        return;
+    const bot = getBot(accountId);
+    if (!bot)
+        return;
+    try {
+        await acquireChatSendSlot(`user:${owner}`);
+        await bot.api.sendMessageToUser(owner, text, { format: "markdown" });
+    }
+    catch (err) {
+        api.logger.warn(`[MAX] owner notification failed: ${sanitizeMaxErrorForLog(err)}`);
+    }
+}
+const EVENT_UPDATE_TYPES = new Set([
+    "message_removed",
+    "comment_edited",
+    "comment_removed",
+    "bot_added",
+    "bot_removed",
+    "chat_title_changed",
+    "bot_admin_permissions_changed",
+    "dialog_cleared",
+    "dialog_removed",
+    "dialog_muted",
+    "dialog_unmuted",
+    "user_added",
+    "user_removed",
+    "bot_stopped",
+]);
+/** Handle non-message updates: chat registry, moderation logs and owner notices. */
+async function handleMaxEventUpdate(api, update, token, accountId) {
+    const type = update?.update_type;
+    if (typeof type !== "string" || !EVENT_UPDATE_TYPES.has(type))
+        return false;
+    const cfg = api.runtime?.config?.current?.() ?? api.config ?? {};
+    const account = resolveAccount(cfg, accountId);
+    const chatIdRaw = update?.chat_id ?? update?.message?.recipient?.chat_id ?? update?.chat?.chat_id;
+    const chatId = chatIdRaw != null ? String(chatIdRaw) : undefined;
+    if (type === "bot_added" || type === "chat_title_changed") {
+        if (chatId && Number.isFinite(Number(chatId))) {
+            const chatType = update?.chat_type === "channel"
+                ? "channel"
+                : update?.chat_type === "chat"
+                    ? "chat"
+                    : Number(chatId) < 0
+                        ? "chat"
+                        : "dialog";
+            const title = typeof update?.title === "string"
+                ? update.title
+                : typeof update?.chat?.title === "string"
+                    ? update.chat.title
+                    : undefined;
+            await upsertMaxChat(accountId, { chatId: Number(chatId), type: chatType, title }).catch(() => { });
+        }
+        if (type === "bot_added") {
+            api.logger.info(`[MAX] bot added to chat ${chatId ?? "?"}`);
+            await notifyMaxOwner(api, account, accountId, type, chatId, `🤖 Бот добавлен в чат ${chatId ?? "?"}`);
+        }
+        return true;
+    }
+    if (type === "bot_removed" || type === "dialog_removed" || type === "dialog_cleared") {
+        if (chatId && Number.isFinite(Number(chatId))) {
+            await markMaxChatRemoved(accountId, Number(chatId)).catch(() => { });
+        }
+        api.logger.info(`[MAX] chat removed/cleared: ${type} ${chatId ?? ""}`.trim());
+        await notifyMaxOwner(api, account, accountId, type, chatId, `🚪 Событие в MAX: ${type}, чат ${chatId ?? "?"}`);
+        return true;
+    }
+    if (type === "bot_admin_permissions_changed") {
+        const perms = Array.isArray(update?.permissions) ? update.permissions.join(",") : "?";
+        api.logger.warn(`[MAX] bot admin permissions changed: chat=${chatId ?? "?"} permissions=${perms}`);
+        await notifyMaxOwner(api, account, accountId, type, chatId, `🛡 Права администратора бота изменены в чате ${chatId ?? "?"}: ${perms}`);
+        return true;
+    }
+    if (type === "message_removed" || type === "comment_removed") {
+        if (MAX_MODERATION_EVENTS.has(type)) {
+            const what = type === "message_removed" ? "сообщение" : "комментарий";
+            const mid = update?.message_id ?? update?.comment_id ?? "?";
+            api.logger.info(`[MAX] ${type}: chat=${chatId ?? "?"} id=${mid}`);
+            await notifyMaxOwner(api, account, accountId, type, chatId, `🧹 Удалено ${what} в чате ${chatId ?? "?"} (id ${mid})`);
+        }
+        return true;
+    }
+    if (type === "comment_edited")
+        return true;
+    if (type === "user_added" || type === "user_removed") {
+        await notifyMaxOwner(api, account, accountId, type, chatId, `👥 ${type} в чате ${chatId ?? "?"}`);
+        return true;
+    }
+    if (type === "bot_stopped") {
+        await notifyMaxOwner(api, account, accountId, type, chatId, `⏸ Бот остановлен в чате ${chatId ?? "?"}`);
+        return true;
+    }
+    // Remaining event types in EVENT_UPDATE_TYPES (dialog_muted/unmuted).
+    return true;
+}
+/** `/models` menu: inline keyboard with callback payloads `mxmodel:<model>`. */
+async function sendMaxModelsMenu(api, facts, token, accountId) {
+    const cfg = api.runtime?.config?.current?.() ?? api.config ?? {};
+    const account = resolveAccount(cfg, accountId);
+    const bot = getBot(accountId);
+    if (!bot)
+        return false;
+    const defaults = cfg?.agents?.defaults ?? {};
+    const allowed = Array.isArray(defaults?.modelPolicy?.allow)
+        ? defaults.modelPolicy.allow.filter((m) => typeof m === "string")
+        : [];
+    const configured = defaults?.models && typeof defaults.models === "object" ? Object.keys(defaults.models) : [];
+    const models = [...new Set(allowed.length > 0 ? allowed : configured)].slice(0, 30);
+    if (models.length === 0)
+        return false;
+    const rows = [];
+    for (let i = 0; i < models.length; i += 2) {
+        rows.push(models.slice(i, i + 2).map((m) => {
+            const alias = defaults?.models?.[m]?.alias;
+            return { text: String(alias || m), payload: `mxmodel:${m}` };
+        }));
+    }
+    const keyboard = toInlineKeyboardAttachment(rows);
+    const text = "Выберите модель:";
+    try {
+        if (facts.replyTarget) {
+            const userId = Number(facts.replyTarget.replace(/^max:user:/i, ""));
+            await acquireChatSendSlot(`user:${userId}`);
+            await bot.api.sendMessageToUser(userId, text, { attachments: [keyboard] });
+        }
+        else {
+            await acquireChatSendSlot(`chat:${facts.chatId}`);
+            await bot.api.sendMessageToChat(Number(facts.chatId), text, { attachments: [keyboard] });
+        }
+        return true;
+    }
+    catch (err) {
+        api.logger.warn(`[MAX] models menu failed: ${sanitizeMaxErrorForLog(err)}`);
+        return false;
+    }
+}
 /** Shared update handler for webhook and polling transports. */
-export async function handleUpdate(api, update, token) {
-    const facts = extractInboundFacts(update);
+export async function handleUpdate(api, update, token, accountId = DEFAULT_ACCOUNT_ID) {
+    const type = update?.update_type;
+    const cfgNow = api.runtime?.config?.current?.() ?? api.config ?? {};
+    const accountNow = resolveAccount(cfgNow, accountId);
+    // Stale events (after downtime) must not trigger new turns.
+    if (accountNow.maxEventAgeMinutes != null &&
+        accountNow.maxEventAgeMinutes > 0 &&
+        typeof update?.timestamp === "number" &&
+        (type === "message_created" || type === "bot_started" || type === "comment_created")) {
+        const ageMs = Date.now() - update.timestamp;
+        if (ageMs > accountNow.maxEventAgeMinutes * 60_000) {
+            api.logger.info(`[MAX] stale update ignored: type=${type} age=${Math.round(ageMs / 1000)}s`);
+            return;
+        }
+    }
+    await recoverMaxUpdate(api, update, token, accountId);
+    if (await handleMaxEventUpdate(api, update, token, accountId))
+        return;
+    let facts = extractInboundFacts(update, accountId);
     if (!facts) {
-        noteIgnoredUpdateType(api, update?.update_type);
+        noteIgnoredUpdateType(api, type);
         return;
     }
     // Loop protection: never react to other bots (or our own echo)
     if (facts.senderIsBot)
         return;
+    // Model picker callback: turn the press into the regular `/model <id>` command.
+    if (facts.callbackId && facts.callbackPayload?.startsWith("mxmodel:")) {
+        const bot = getBot(accountId);
+        const model = facts.callbackPayload.slice("mxmodel:".length);
+        if (bot) {
+            try {
+                await bot.api.answerOnCallback(facts.callbackId, { notification: "Модель выбрана" });
+            }
+            catch (err) {
+                api.logger.warn(`[MAX] answerOnCallback failed: ${err?.message ?? err}`);
+            }
+        }
+        facts = {
+            ...facts,
+            messageId: `callback:${facts.callbackId}:model`,
+            text: `/model ${model}`,
+            callbackId: undefined,
+            callbackPayload: undefined,
+        };
+    }
     if (isDuplicate(facts.messageId)) {
         api.logger.info(`[MAX] duplicate message ${facts.messageId} ignored`);
         return;
     }
+    // Comments follow group access/mention rules for the channel chat.
+    if (facts.commentPostId)
+        facts.isGroup = true;
     // Operator controls (approval / ask_user buttons on presentation keyboards)
     // resolve through the canonical gateway runtimes and never enter the agent
     // pipeline. The callback answer replaces the keyboard message with a status
@@ -1023,14 +1429,14 @@ export async function handleUpdate(api, update, token) {
     if (facts.callbackId && facts.callbackPayload) {
         const control = decodeMaxPresentationCallback(facts.callbackPayload);
         if (control?.kind === "approval" || control?.kind === "question") {
-            const bot = getBot();
+            const bot = getBot(accountId);
             if (bot) {
                 const cfg = api.runtime?.config?.current?.() ?? api.config ?? {};
                 const section = cfg?.channels?.[MAX_CHANNEL_ID] ?? {};
                 await resolveMaxRuntimeControlCallback({
                     action: control,
                     cfg,
-                    accountId: DEFAULT_ACCOUNT_ID,
+                    accountId,
                     senderId: facts.senderId,
                     allowFrom: Array.isArray(section.allowFrom) ? section.allowFrom : [],
                     sourceText: facts.callbackSourceText,
@@ -1044,12 +1450,10 @@ export async function handleUpdate(api, update, token) {
         }
     }
     // Inline keyboard callbacks: MAX shows a spinner on the button until the
-    // bot answers; acknowledge immediately. The API rejects a truly empty
-    // answer ("message or notification required"), so send a zero-width-space
-    // notification — it renders as a blank toast.
-    // The synthesized inbound still runs the full agent turn.
+    // bot answers; acknowledge immediately. A zero-width-space notification
+    // renders as a blank toast.
     if (facts.callbackId) {
-        const bot = getBot();
+        const bot = getBot(accountId);
         if (bot) {
             try {
                 await bot.api.answerOnCallback(facts.callbackId, { notification: "\u200b" });
@@ -1061,10 +1465,23 @@ export async function handleUpdate(api, update, token) {
     }
     // Access gate BEFORE any download, session record or last-route write: a
     // blocked sender causes zero fetches and zero disk writes.
-    if (!(await checkDmAccess(api, facts)))
+    if (!(await checkDmAccess(api, facts, accountId)))
         return;
-    if (!(await checkGroupAccess(api, facts)))
+    if (!(await checkGroupAccess(api, facts, accountId)))
         return;
+    // Remember the admitted dialog for timestamp-based recovery of body-less
+    // message_created updates and directory listings.
+    if (!facts.isGroup && Number.isFinite(Number(facts.chatId))) {
+        void upsertMaxChat(accountId, {
+            chatId: Number(facts.chatId),
+            type: "dialog",
+            lastInboundAt: Date.now(),
+        }).catch(() => { });
+    }
+    if (!facts.callbackId && facts.text.trim() === "/models" && !facts.commentPostId) {
+        if (await sendMaxModelsMenu(api, facts, token, accountId))
+            return;
+    }
     await runInbound(api, facts, token);
 }
 export default defineChannelPluginEntry({
@@ -1087,64 +1504,105 @@ export default defineChannelPluginEntry({
     },
     async registerFull(api) {
         const cfg = api.config;
-        const section = cfg?.channels?.[MAX_CHANNEL_ID];
-        const token = section?.token;
-        if (!token) {
-            api.logger.warn("[MAX] No token found, bot not initialized");
-            return;
+        const ids = listMaxAccountIds(cfg);
+        const accounts = ids
+            .map((id) => resolveAccount(cfg, id))
+            .filter((account) => account.enabled);
+        const configured = accounts.filter((account) => account.token);
+        for (const account of accounts) {
+            const warning = resolveGroupPolicyWarning({
+                groupPolicy: account.groupPolicy,
+                groupAllowFrom: account.groupAllowFrom,
+            });
+            if (warning)
+                api.logger.warn(`[MAX] ${warning}`);
         }
-        const groupWarning = resolveGroupPolicyWarning(section);
-        if (groupWarning)
-            api.logger.warn(`[MAX] ${groupWarning}`);
+        if (configured.length === 0) {
+            api.logger.warn("[MAX] No token found, bot not initialized");
+        }
         // The channel gateway lifecycle (gateway.startAccount) owns bot startup;
-        // here we expose the inbound handler and the webhook HTTP route.
-        setMaxUpdateHandler((update, handlerToken) => handleUpdate(api, update, handlerToken));
-        // Agent tool: send a file into the current MAX chat. Registered as a
-        // factory so the per-run tool context (delivery route, agent, workspace)
-        // is captured fresh for each session.
+        // here we expose the inbound handler, tools and per-account webhook routes.
+        setMaxUpdateHandler((update, handlerToken, handlerAccountId) => handleUpdate(api, update, handlerToken, handlerAccountId ?? DEFAULT_ACCOUNT_ID));
+        // Agent tool: send a file into the current MAX chat.
         api.registerTool((toolCtx) => createMaxSendFileTool(toolCtx));
-        // --- Webhook handler ---
-        api.registerHttpRoute({
-            path: "/max/webhook",
-            auth: "plugin",
-            handler: async (req, res) => {
-                try {
-                    if (section?.webhookSecret) {
-                        const header = req.headers["x-max-bot-api-secret"];
-                        const provided = Array.isArray(header) ? header[0] : header;
-                        const expected = String(section.webhookSecret);
-                        const authorized = typeof provided === "string" &&
-                            provided.length === expected.length &&
-                            timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
-                        if (!authorized) {
-                            res.statusCode = 403;
-                            res.end("forbidden");
+        for (const account of configured) {
+            const accountId = account.accountId ?? DEFAULT_ACCOUNT_ID;
+            const token = account.token;
+            if (account.transport !== "webhook" || !account.webhookUrl)
+                continue;
+            // Durable journal before the webhook ACK + ordered per-chat queue.
+            const journal = await openMaxUpdateJournal({ accountId, warn: (m) => api.logger.warn(m) });
+            const queue = new MaxWebhookQueue({
+                journal,
+                handler: (update) => runOutsideInheritedRootWork(() => handleUpdate(api, update, token, accountId)),
+                log: api.logger,
+            });
+            for (const entry of await journal.listPending()) {
+                queue.enqueue({ key: entry.key, file: entry.file, update: entry.update });
+            }
+            api.registerHttpRoute({
+                path: account.webhookPath,
+                auth: "plugin",
+                handler: async (req, res) => {
+                    try {
+                        if (account.webhookSecret) {
+                            const header = req.headers["x-max-bot-api-secret"];
+                            const provided = Array.isArray(header) ? header[0] : header;
+                            const expected = String(account.webhookSecret);
+                            const authorized = typeof provided === "string" &&
+                                provided.length === expected.length &&
+                                timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
+                            if (!authorized) {
+                                res.statusCode = 403;
+                                res.end("forbidden");
+                                return true;
+                            }
+                        }
+                        const body = await new Promise((resolve, reject) => {
+                            let data = "";
+                            req.on("data", (chunk) => (data += chunk));
+                            req.on("end", () => resolve(data));
+                            req.on("error", reject);
+                        });
+                        let update;
+                        try {
+                            update = JSON.parse(body);
+                        }
+                        catch {
+                            res.statusCode = 400;
+                            res.end("bad request");
                             return true;
                         }
+                        if (!update || typeof update !== "object") {
+                            res.statusCode = 400;
+                            res.end("bad request");
+                            return true;
+                        }
+                        // Dedupe tombstones + durable append happen BEFORE the HTTP 200:
+                        // a crash after ACK still replays the update after restart.
+                        const key = maxUpdateKey(update);
+                        if (key && journal.isCompleted(key)) {
+                            res.statusCode = 200;
+                            res.end("ok");
+                            return true;
+                        }
+                        const appended = await journal.append(update, key);
+                        res.statusCode = 200;
+                        res.end("ok");
+                        queue.enqueue({ key: appended.key, file: appended.file, update });
+                        return true;
                     }
-                    const body = await new Promise((resolve, reject) => {
-                        let data = "";
-                        req.on("data", (chunk) => (data += chunk));
-                        req.on("end", () => resolve(data));
-                        req.on("error", reject);
-                    });
-                    const update = JSON.parse(body);
-                    // MAX requires a timely HTTP 200; process after ACK. The request's
-                    // root-work admission ends with the response, so detach the async
-                    // processing from that context (see runOutsideInheritedRootWork).
-                    res.statusCode = 200;
-                    res.end("ok");
-                    runOutsideInheritedRootWork(() => handleUpdate(api, update, token).catch((err) => api.logger.error("[MAX] update handling failed: " + (err?.message ?? err))));
-                    return true;
-                }
-                catch (err) {
-                    api.logger.error("[MAX] Webhook error: " + err.message);
-                    res.statusCode = 500;
-                    res.end("error");
-                    return true;
-                }
-            },
-        });
+                    catch (err) {
+                        api.logger.error("[MAX] Webhook error: " + sanitizeMaxErrorForLog(err));
+                        if (!res.headersSent) {
+                            res.statusCode = 500;
+                            res.end("error");
+                        }
+                        return true;
+                    }
+                },
+            });
+        }
     },
 });
 //# sourceMappingURL=index.js.map

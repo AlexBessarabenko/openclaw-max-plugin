@@ -2,14 +2,18 @@ import { createChatChannelPlugin } from "openclaw/plugin-sdk/channel-core";
 import { createAccountStatusSink, waitUntilAbort } from "openclaw/plugin-sdk/channel-outbound";
 import { buildProbeChannelStatusSummary } from "openclaw/plugin-sdk/channel-status";
 import { createComputedAccountStatusAdapter, createDefaultChannelRuntimeState } from "openclaw/plugin-sdk/status-helpers";
+import { lstatSync, readFileSync } from "node:fs";
 import { Bot } from "@maxhub/max-bot-api-client-ts";
 import { createMaxScopedFetch } from "./certs.js";
+import { createCheckedFetch, maxApiRequest } from "./src/api.js";
+import { toMaxMarkdown, resolveMaxTableMode, MAX_DECLARED_TABLE_MODE } from "./src/format.js";
+import { acquireMaxConsumerLeases } from "./src/consumer-lease.js";
+import { maxChannelSecrets } from "./src/secret-contract.js";
 import { getAgentScopedMediaLocalRoots } from "openclaw/plugin-sdk/media-runtime";
 import { downloadRemoteMedia, readLocalMedia } from "./src/media-access.js";
 import { isPrivateOrLoopbackHost } from "openclaw/plugin-sdk/ssrf-runtime";
 import { primeSeenMessageIds, recentSeenMessageIds } from "./src/dedup.js";
 import { acquireChatSendSlot } from "./src/send-limiter.js";
-import { alignMarkdownTables } from "./src/markdown-tables.js";
 import { loadMaxPollingState, saveMaxPollingState } from "./src/polling-state.js";
 import { maxMessageActions } from "./src/actions.js";
 import { MAX_KEYBOARD_LIMITS, MAX_PRESENTATION_ROW_SIZE, parseInlineKeyboardInput, resolvePayloadKeyboardButtons, toInlineKeyboardAttachment, } from "./src/keyboards.js";
@@ -22,22 +26,128 @@ export const DEFAULT_API_BASE_URL = "https://platform-api2.max.ru";
 function resolveAccountId(params) {
     return params.accountId ?? DEFAULT_ACCOUNT_ID;
 }
+/** Read a plain secret file (regular file only, no symlinks) — tokenFile/webhookSecretFile. */
+function readMaxSecretFile(filePath) {
+    if (typeof filePath !== "string" || !filePath.trim())
+        return undefined;
+    try {
+        const st = lstatSync(filePath);
+        if (!st.isFile() || st.size > 256 * 1024)
+            return undefined;
+        const value = readFileSync(filePath, "utf8").trim();
+        return value || undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+function resolveStringSecret(value) {
+    if (typeof value === "string" && value.trim())
+        return value.trim();
+    // A SecretRef object is resolved by the gateway into a string before the
+    // runtime snapshot is built (see src/secret-contract.ts). An unresolved
+    // object is not a usable token.
+    return undefined;
+}
+export function listMaxAccountIds(cfg) {
+    const section = cfg.channels?.[MAX_CHANNEL_ID] ?? {};
+    const ids = [DEFAULT_ACCOUNT_ID];
+    const accounts = section.accounts;
+    if (accounts && typeof accounts === "object" && !Array.isArray(accounts)) {
+        for (const key of Object.keys(accounts)) {
+            if (key && key !== DEFAULT_ACCOUNT_ID && !ids.includes(key))
+                ids.push(key);
+        }
+    }
+    return ids;
+}
 export function resolveAccount(cfg, accountId) {
-    const section = cfg.channels?.[MAX_CHANNEL_ID];
-    const token = section?.token ?? "";
+    const top = (cfg.channels?.[MAX_CHANNEL_ID] ?? {});
+    const id = accountId ?? DEFAULT_ACCOUNT_ID;
+    const accounts = top.accounts && typeof top.accounts === "object" ? top.accounts : {};
+    const named = id !== DEFAULT_ACCOUNT_ID && accounts[id] && typeof accounts[id] === "object" ? accounts[id] : undefined;
+    const section = named ? { ...top, ...named } : { ...top };
+    delete section.accounts;
+    // Per-bot settings never inherit from the default account: a named bot must
+    // not silently reuse the default bot's token, webhook subscription or secret.
+    if (named) {
+        for (const key of [
+            "token",
+            "botToken",
+            "tokenFile",
+            "webhookSecret",
+            "webhookSecretFile",
+            "webhookUrl",
+            "webhookPath",
+            "transport",
+        ]) {
+            if (!Object.prototype.hasOwnProperty.call(named, key))
+                delete section[key];
+        }
+    }
+    let token = resolveStringSecret(section.token) ?? resolveStringSecret(section.botToken) ?? "";
+    let tokenSource = token
+        ? typeof section.token === "string"
+            ? "config"
+            : "secret"
+        : "none";
+    if (!token) {
+        const fileToken = readMaxSecretFile(section.tokenFile);
+        if (fileToken) {
+            token = fileToken;
+            tokenSource = "file";
+        }
+    }
+    if (!token && id === DEFAULT_ACCOUNT_ID && typeof process.env.MAX_BOT_TOKEN === "string" && process.env.MAX_BOT_TOKEN.trim()) {
+        token = process.env.MAX_BOT_TOKEN.trim();
+        tokenSource = "env";
+    }
+    const webhookSecret = resolveStringSecret(section.webhookSecret) ?? readMaxSecretFile(section.webhookSecretFile);
+    const webhookUrl = typeof section.webhookUrl === "string" && section.webhookUrl.trim() ? section.webhookUrl.trim() : undefined;
+    const explicitTransport = section.transport === "polling" || section.transport === "webhook" ? section.transport : undefined;
+    const transport = explicitTransport ?? (webhookUrl ? "webhook" : "polling");
+    const enabled = top.enabled !== false && (named ? named.enabled !== false : true);
     return {
-        accountId: accountId ?? null,
+        accountId: id,
         token,
-        enabled: section?.enabled !== false,
+        tokenSource,
+        enabled,
         configured: Boolean(token),
-        allowFrom: section?.allowFrom ?? [],
-        dmPolicy: section?.dmPolicy,
-        webhookUrl: section?.webhookUrl,
-        webhookSecret: section?.webhookSecret,
-        apiBaseUrl: section?.apiBaseUrl ?? DEFAULT_API_BASE_URL,
-        httpProxy: section?.httpProxy,
-        commands: section?.commands,
+        allowFrom: Array.isArray(section.allowFrom) ? section.allowFrom : [],
+        dmPolicy: section.dmPolicy,
+        groupPolicy: section.groupPolicy,
+        groupAllowFrom: Array.isArray(section.groupAllowFrom) ? section.groupAllowFrom : undefined,
+        groups: section.groups && typeof section.groups === "object" ? section.groups : undefined,
+        requireMention: typeof section.requireMention === "boolean" ? section.requireMention : undefined,
+        webhookUrl,
+        webhookSecret,
+        transport,
+        webhookPath: typeof section.webhookPath === "string" && section.webhookPath.trim()
+            ? section.webhookPath.trim()
+            : id === DEFAULT_ACCOUNT_ID
+                ? "/max/webhook"
+                : `/max/webhook/${encodeURIComponent(id)}`,
+        apiBaseUrl: typeof section.apiBaseUrl === "string" && section.apiBaseUrl.trim() ? section.apiBaseUrl.trim() : DEFAULT_API_BASE_URL,
+        httpProxy: resolveStringSecret(section.httpProxy),
+        commands: section.commands,
+        actions: section.actions && typeof section.actions === "object" ? section.actions : undefined,
+        markdown: section.markdown && typeof section.markdown === "object" ? section.markdown : undefined,
+        mediaMaxMb: typeof section.mediaMaxMb === "number" && section.mediaMaxMb > 0 ? section.mediaMaxMb : undefined,
+        maxEventAgeMinutes: typeof section.maxEventAgeMinutes === "number" && section.maxEventAgeMinutes >= 0 ? section.maxEventAgeMinutes : undefined,
+        markSeen: typeof section.markSeen === "boolean" ? section.markSeen : undefined,
+        logInboundPreview: typeof section.logInboundPreview === "boolean" ? section.logInboundPreview : undefined,
+        notify: typeof section.notify === "boolean" ? section.notify : undefined,
+        disableLinkPreview: typeof section.disableLinkPreview === "boolean" ? section.disableLinkPreview : undefined,
+        streaming: section.streaming,
+        eventNotifications: section.eventNotifications && typeof section.eventNotifications === "object" ? section.eventNotifications : undefined,
     };
+}
+/** Resolve markdown table mode for a bot (account config captured at init). */
+const botMarkdown = new WeakMap();
+const botFetches = new WeakMap();
+export function formatMaxOutboundText(text, markdown, bot) {
+    const mode = resolveMaxTableMode({ markdown: markdown ?? (bot ? botMarkdown.get(bot) : undefined) });
+    return toMaxMarkdown(text, { tableMode: mode });
 }
 /** Strip routing prefixes ("max:", "max:group:") from a delivery target. */
 export function stripMaxTarget(target) {
@@ -88,7 +198,7 @@ export async function sendMaxMessage(bot, to, text, extra) {
     const target = resolveSendTarget(to);
     // MAX markdown has no table syntax — align pipe tables into monospace blocks.
     if (extra?.format === "markdown")
-        text = alignMarkdownTables(text);
+        text = formatMaxOutboundText(text, undefined, bot);
     const hasAttachments = Array.isArray(extra?.attachments) && extra.attachments.length > 0;
     const maxAttempts = hasAttachments ? 1 + ATTACHMENT_RETRY_DELAYS_MS.length : 1;
     await acquireChatSendSlot(sendLimiterKey(target));
@@ -117,13 +227,14 @@ export async function sendMaxMessage(bot, to, text, extra) {
  */
 export async function sendMaxBody(bot, to, body) {
     const target = resolveSendTarget(to);
-    const bodyText = body.format === "markdown" && body.text ? alignMarkdownTables(body.text) : body.text;
+    const bodyText = body.format === "markdown" && body.text ? formatMaxOutboundText(body.text, undefined, bot) : body.text;
     const payload = {
         ...(bodyText ? { text: bodyText } : {}),
         ...(body.attachments ? { attachments: body.attachments } : {}),
         ...(body.link ? { link: body.link } : {}),
         ...(body.format ? { format: body.format } : {}),
         ...(body.notify !== undefined ? { notify: body.notify } : {}),
+        ...(body.disable_link_preview !== undefined ? { disable_link_preview: body.disable_link_preview } : {}),
     };
     await acquireChatSendSlot(sendLimiterKey(target));
     const res = "userId" in target
@@ -148,6 +259,7 @@ export async function sendMaxBody(bot, to, body) {
 export const maxMessaging = {
     targetPrefixes: ["max"],
     normalizeTarget: (raw) => normalizeMaxTarget(raw) || undefined,
+    defaultMarkdownTableMode: MAX_DECLARED_TABLE_MODE,
     inferTargetChatType: ({ to }) => {
         const id = normalizeMaxTarget(to);
         if (MAX_USER_TARGET_RE.test(id))
@@ -202,10 +314,13 @@ export async function rawUploadMaxMedia(bot, type, data, filename) {
     const { url, token } = await bot.api.raw.uploads.getUploadUrl({ type });
     const form = new FormData();
     form.append("data", new Blob([data]), filename);
-    const res = await maxFetch(url, { method: "POST", body: form });
-    if (!res.ok)
-        throw new Error(`media upload failed: HTTP ${res.status}`);
+    const uploadFetch = botFetches.get(bot) ?? getMaxFetch();
+    const res = await uploadFetch(url, { method: "POST", body: form });
     const json = (await res.json().catch(() => ({})));
+    if (!res.ok || json?.success === false) {
+        const code = typeof json?.code === "string" ? json.code.slice(0, 64) : undefined;
+        throw new Error(`media upload failed: HTTP ${res.status}${code ? ` (code=${code})` : ""}`);
+    }
     if (type === "image" && json.photos && typeof json.photos === "object") {
         return { type, payload: { photos: json.photos } };
     }
@@ -317,8 +432,8 @@ export async function sendMaxMediaGroup(bot, params) {
     }
     return messageIds;
 }
-// Store bot instance for outbound messaging
-let botInstance = null;
+// Per-account bot instances for outbound messaging (multi-account).
+const botInstances = new Map();
 /**
  * Startup warning for the permissive group posture: with groupPolicy=open and
  * no groupAllowFrom the bot answers everyone in every group it is added to.
@@ -333,11 +448,11 @@ export function resolveGroupPolicyWarning(section) {
     }
     return null;
 }
-/** Scoped fetch of the currently initialized account (proxy-aware). */
-let maxFetch = createMaxScopedFetch();
+/** Scoped base fetch of each account (proxy-aware; not response-checking). */
+const maxFetchByAccount = new Map();
 /** Scoped fetch for direct calls outside bot init (probes, attachment downloads). */
-export function getMaxFetch() {
-    return maxFetch;
+export function getMaxFetch(accountId = DEFAULT_ACCOUNT_ID) {
+    return maxFetchByAccount.get(accountId) ?? createMaxScopedFetch();
 }
 /**
  * Pairing approval notice, sent after `openclaw pairing approve` (with
@@ -547,13 +662,15 @@ async function probeMaxAccount(account, timeoutMs) {
     if (!account.token)
         return { ok: false, error: "token is not configured" };
     try {
-        const resp = await createMaxScopedFetch(undefined, account.httpProxy)(`${account.apiBaseUrl}/me`, {
-            headers: { Authorization: account.token },
-            signal: AbortSignal.timeout(timeoutMs),
+        const bot = await maxApiRequest({
+            fetchImpl: getMaxFetch(account.accountId ?? DEFAULT_ACCOUNT_ID),
+            baseUrl: account.apiBaseUrl,
+            token: account.token,
+            method: "GET",
+            path: "/me",
+            timeoutMs,
+            attempts: 1,
         });
-        if (!resp.ok)
-            return { ok: false, error: `HTTP ${resp.status}` };
-        const bot = (await resp.json());
         return { ok: true, bot };
     }
     catch (err) {
@@ -634,28 +751,32 @@ export const maxPlugin = createChatChannelPlugin({
                 return params.cfg;
             },
         },
+        // SecretRef contract: token, botToken, webhookSecret, httpProxy resolve
+        // before the runtime snapshot is built (dist/secret-contract-api.js).
+        secrets: maxChannelSecrets,
         // Message-tool actions owned by the channel (edit/delete/pin/unpin/
-        // sticker/sendAttachment); plain send stays on the core outbound path.
+        // sticker/sendAttachment/read/comments/admin/send);
         actions: maxMessageActions,
         config: {
             resolveAccount,
             listAccountIds(cfg) {
-                return [DEFAULT_ACCOUNT_ID];
+                return listMaxAccountIds(cfg);
             },
             // Diagnostics for `openclaw status` — never leaks the token itself.
             inspectAccount: (cfg, accountId) => {
-                const section = cfg.channels?.[MAX_CHANNEL_ID] ?? {};
-                const account = resolveAccount(cfg, accountId);
+                const id = accountId ?? DEFAULT_ACCOUNT_ID;
+                const account = resolveAccount(cfg, id);
                 return {
-                    accountId: account.accountId ?? DEFAULT_ACCOUNT_ID,
+                    accountId: id,
                     enabled: account.enabled,
                     configured: account.configured,
-                    tokenSource: account.token ? "config" : "none",
+                    tokenSource: account.tokenSource,
                     tokenPreview: maskMaxToken(account.token),
                     dmPolicy: account.dmPolicy ?? "allowlist",
-                    groupPolicy: section.groupPolicy ?? "open",
-                    webhook: account.webhookUrl ? "webhook" : "polling",
-                    streaming: section.streaming !== false,
+                    groupPolicy: account.groupPolicy ?? "open",
+                    webhook: account.transport,
+                    webhookPath: account.webhookPath,
+                    streaming: account.streaming !== false,
                     httpProxy: Boolean(account.httpProxy),
                 };
             },
@@ -694,9 +815,10 @@ export const maxPlugin = createChatChannelPlugin({
     pairing: {
         idLabel: "MAX user ID",
         notifyApproval: async (params) => {
-            if (!botInstance)
+            const bot = getBot(params.accountId ?? DEFAULT_ACCOUNT_ID);
+            if (!bot)
                 return;
-            await sendMaxPairingApproval(botInstance, params.id);
+            await sendMaxPairingApproval(bot, params.id);
         },
     },
     // Threading: how replies are delivered
@@ -746,6 +868,7 @@ export const maxPlugin = createChatChannelPlugin({
             // here by the core — sendText alone would silently drop the keyboard.
             sendPayload: sendMaxPayload,
             deliveryCapabilities: {
+                pin: true,
                 durableFinal: {
                     text: true,
                     media: true,
@@ -755,11 +878,37 @@ export const maxPlugin = createChatChannelPlugin({
                     messageSendingHooks: true,
                 },
             },
+            pinDeliveredMessage: async ({ cfg, target, messageId, pin }) => {
+                const p = typeof pin === "boolean" ? { enabled: pin } : pin;
+                if (!p?.enabled)
+                    return;
+                const account = resolveAccount(cfg, target.accountId ?? DEFAULT_ACCOUNT_ID);
+                if (account.actions?.pin === false) {
+                    if (p.required)
+                        throw new Error('MAX action "pin" is disabled by channels.max.actions');
+                    return;
+                }
+                const t = normalizeMaxTarget(target.to);
+                const isDialog = /^user:/i.test(t) || (Number.isFinite(Number(t)) && Number(t) > 0);
+                if (isDialog) {
+                    if (p.required)
+                        throw new Error("MAX pins are supported only in groups/channels");
+                    return;
+                }
+                const chatId = Number(t);
+                if (!Number.isFinite(chatId)) {
+                    if (p.required)
+                        throw new Error(`invalid MAX chat target "${target.to}"`);
+                    return;
+                }
+                const bot = ensureBotForOutbound(cfg, target.accountId ?? DEFAULT_ACCOUNT_ID);
+                await bot.api.pinMessage(chatId, messageId, p.notify !== undefined ? { notify: p.notify } : undefined);
+            },
         },
         attachedResults: {
             channel: MAX_CHANNEL_ID,
             sendText: async (params) => {
-                const bot = ensureBotForOutbound(params.cfg);
+                const bot = ensureBotForOutbound(params.cfg, params.accountId ?? DEFAULT_ACCOUNT_ID);
                 const opts = resolveMaxSendOptions(params.cfg);
                 // The core's `silent` flag maps to MAX notify=false.
                 if (params.silent === true)
@@ -768,7 +917,7 @@ export const maxPlugin = createChatChannelPlugin({
                 return { messageId: extractSentMessageId(sent) };
             },
             sendMedia: async (params) => {
-                const bot = ensureBotForOutbound(params.cfg);
+                const bot = ensureBotForOutbound(params.cfg, params.accountId ?? DEFAULT_ACCOUNT_ID);
                 const mediaUrl = params.mediaUrl;
                 if (!mediaUrl) {
                     throw new Error("mediaUrl is required");
@@ -789,31 +938,41 @@ export const maxPlugin = createChatChannelPlugin({
         },
     },
 });
-// Initialize bot function
-export function initializeBot(token, apiBaseUrl, httpProxy) {
-    if (botInstance) {
+// Initialize bot for an account (checked fetch: HTTP 200 success:false throws).
+const DEFAULT_MARKDOWN = undefined;
+export function initializeBot(token, apiBaseUrl, httpProxy, opts) {
+    const accountId = opts?.accountId ?? DEFAULT_ACCOUNT_ID;
+    const prev = botInstances.get(accountId);
+    if (prev) {
         try {
-            botInstance.stopPolling();
+            prev.stopPolling();
         }
         catch {
             // previous instance was not polling
         }
     }
-    maxFetch = createMaxScopedFetch(undefined, httpProxy);
-    botInstance = new Bot(token, {
+    const baseFetch = createMaxScopedFetch(undefined, httpProxy);
+    maxFetchByAccount.set(accountId, baseFetch);
+    const checkedFetch = createCheckedFetch(baseFetch);
+    const bot = new Bot(token, {
         clientOptions: {
             baseUrl: apiBaseUrl ?? DEFAULT_API_BASE_URL,
-            // Scoped TLS: Russian national CAs apply to MAX hosts only; the
-            // process-wide trust store is never touched. Optional proxy tunnels
-            // MAX traffic only.
-            fetch: maxFetch,
+            // Scoped TLS (Russian CAs for MAX hosts only) + success:false validation.
+            fetch: checkedFetch,
         },
     });
-    return botInstance;
+    botFetches.set(bot, baseFetch);
+    botMarkdown.set(bot, opts?.markdown ?? DEFAULT_MARKDOWN);
+    botInstances.set(accountId, bot);
+    return bot;
 }
-// Get current bot instance
-export function getBot() {
-    return botInstance;
+// Get bot instance (default account unless specified)
+export function getBot(accountId = DEFAULT_ACCOUNT_ID) {
+    return botInstances.get(accountId) ?? botInstances.get(DEFAULT_ACCOUNT_ID) ?? null;
+}
+export function resetMaxBotInstancesForTests() {
+    botInstances.clear();
+    maxFetchByAccount.clear();
 }
 /**
  * Outbound sends also run outside the gateway lifecycle (e.g. the
@@ -821,33 +980,59 @@ export function getBot() {
  * `initializeBot` was never called. Fall back to a send-only client built
  * from the configured token; `Bot` only starts polling on `.startPolling()`.
  */
-export function ensureBotForOutbound(cfg) {
-    if (botInstance)
-        return botInstance;
-    const account = resolveAccount(cfg, DEFAULT_ACCOUNT_ID);
+export function ensureBotForOutbound(cfg, accountId = DEFAULT_ACCOUNT_ID) {
+    const existing = botInstances.get(accountId);
+    if (existing)
+        return existing;
+    const account = resolveAccount(cfg, accountId);
     if (!account.token)
         throw new Error("MAX token is not configured");
-    return initializeBot(account.token, account.apiBaseUrl, account.httpProxy);
+    return initializeBot(account.token, account.apiBaseUrl, account.httpProxy, {
+        accountId,
+        markdown: account.markdown,
+    });
 }
-/** Update types the polling loop asks for (webhook subscription mirrors this). */
-const POLL_ALLOWED_UPDATES = ["message_created", "message_callback", "bot_started", "message_edited"];
+/** Update types long polling asks for. */
+export const MAX_POLL_UPDATE_TYPES = [
+    "message_created",
+    "message_callback",
+    "message_edited",
+    "message_removed",
+    "comment_created",
+    "comment_edited",
+    "comment_removed",
+    "bot_started",
+    "bot_stopped",
+    "bot_added",
+    "bot_removed",
+    "dialog_cleared",
+    "dialog_removed",
+    "chat_title_changed",
+    "user_added",
+    "user_removed",
+    "dialog_muted",
+    "dialog_unmuted",
+];
+/** Webhook additionally receives admin permission changes (webhook only per MAX schema). */
+export const MAX_WEBHOOK_UPDATE_TYPES = [...MAX_POLL_UPDATE_TYPES, "bot_admin_permissions_changed"];
+const POLL_ALLOWED_UPDATES = [...MAX_POLL_UPDATE_TYPES];
 /**
  * Subscribe the account's webhook URL (POST /subscriptions). Shared by
  * startup and the watchdog re-subscribe path.
  */
 export async function subscribeMaxWebhook(account) {
-    const resp = await maxFetch(`${account.apiBaseUrl}/subscriptions`, {
+    await maxApiRequest({
+        fetchImpl: getMaxFetch(account.accountId ?? DEFAULT_ACCOUNT_ID),
+        baseUrl: account.apiBaseUrl,
+        token: account.token,
         method: "POST",
-        headers: { "content-type": "application/json", Authorization: account.token },
-        body: JSON.stringify({
+        path: "/subscriptions",
+        body: {
             url: account.webhookUrl,
-            update_types: POLL_ALLOWED_UPDATES,
+            update_types: [...MAX_WEBHOOK_UPDATE_TYPES],
             ...(account.webhookSecret ? { secret: account.webhookSecret } : {}),
-        }),
+        },
     });
-    if (!resp.ok) {
-        throw new Error(`POST /subscriptions failed: HTTP ${resp.status} ${await resp.text()}`);
-    }
 }
 const WEBHOOK_WATCHDOG_INTERVAL_MS = 12 * 60 * 1000;
 /**
@@ -877,14 +1062,14 @@ export async function registerMaxBotCommands(params) {
     if (commands.length < params.commands.length) {
         params.log?.warn?.(`[MAX] commands truncated to 32 entries (configured ${params.commands.length})`);
     }
-    const resp = await maxFetch(`${params.apiBaseUrl}/me/commands`, {
+    await maxApiRequest({
+        fetchImpl: params.fetchImpl ?? getMaxFetch(params.accountId ?? DEFAULT_ACCOUNT_ID),
+        baseUrl: params.apiBaseUrl,
+        token: params.token,
         method: "PATCH",
-        headers: { "content-type": "application/json", Authorization: params.token },
-        body: JSON.stringify({ commands }),
+        path: "/me/commands",
+        body: { commands },
     });
-    if (!resp.ok) {
-        throw new Error(`PATCH /me/commands failed: HTTP ${resp.status} ${await resp.text()}`);
-    }
     return commands.length;
 }
 /**
@@ -897,12 +1082,13 @@ export function startMaxWebhookWatchdog(params) {
     const timer = setInterval(() => {
         void (async () => {
             try {
-                const resp = await maxFetch(`${account.apiBaseUrl}/subscriptions`, {
-                    headers: { Authorization: account.token },
+                const json = await maxApiRequest({
+                    fetchImpl: getMaxFetch(account.accountId ?? DEFAULT_ACCOUNT_ID),
+                    baseUrl: account.apiBaseUrl,
+                    token: account.token,
+                    method: "GET",
+                    path: "/subscriptions",
                 });
-                if (!resp.ok)
-                    throw new Error(`GET /subscriptions failed: HTTP ${resp.status}`);
-                const json = (await resp.json().catch(() => ({})));
                 const subscriptions = Array.isArray(json?.subscriptions) ? json.subscriptions : [];
                 if (subscriptions.some((s) => s?.url === account.webhookUrl))
                     return;
@@ -934,9 +1120,10 @@ function isTransientPollingError(err) {
  * window. Here the marker (plus the tail of the dedup list) is persisted only
  * AFTER the whole batch has been handed to the inbound handler. A crash
  * mid-batch replays at most one batch; the persisted dedup ids make the
- * replay a no-op. If any update in the batch failed, the in-memory marker
- * still advances (no poison-message loop) but nothing is persisted, so the
- * failed batch is retried after a restart.
+ * replay a no-op. A failed update is retried up to two more times with a
+ * short backoff (500ms, 1000ms); if it still fails the batch stops, the
+ * marker is NOT advanced and the batch is redelivered by the next poll.
+ * Already handled updates are absorbed by the dedup filter.
  */
 export async function runPollingLoop(params) {
     const { bot, accountId, token, handler, signal, log } = params;
@@ -966,27 +1153,42 @@ export async function runPollingLoop(params) {
                 signal,
             });
             delayMs = BASE_DELAY_MS;
+            const UPDATE_RETRY_DELAYS_MS = [500, 1000];
             for (const update of updates ?? []) {
-                try {
-                    await handler(update, token);
-                }
-                catch (err) {
-                    batchFailed = true;
-                    log?.error?.(`[MAX] polling update failed: ${err?.message ?? err}`);
-                }
-            }
-            if (typeof next === "number") {
-                marker = next;
-                if (!batchFailed) {
+                let handled = false;
+                for (let attempt = 0;; attempt++) {
                     try {
-                        await saveMaxPollingState(accountId, {
-                            marker,
-                            seenMessageIds: recentSeenMessageIds(),
-                        });
+                        await handler(update, token, accountId);
+                        handled = true;
+                        break;
                     }
                     catch (err) {
-                        log?.warn?.(`[MAX] polling state persist failed: ${err?.message ?? err}`);
+                        if (signal?.aborted)
+                            return;
+                        if (attempt < UPDATE_RETRY_DELAYS_MS.length) {
+                            log?.warn?.(`[MAX] polling update failed, retry ${attempt + 1}/${UPDATE_RETRY_DELAYS_MS.length}: ${err?.message ?? err}`);
+                            await new Promise((resolve) => setTimeout(resolve, UPDATE_RETRY_DELAYS_MS[attempt]));
+                            continue;
+                        }
+                        log?.error?.(`[MAX] polling update failed after retries; marker not advanced: ${err?.message ?? err}`);
+                        break;
                     }
+                }
+                if (!handled) {
+                    batchFailed = true;
+                    break;
+                }
+            }
+            if (typeof next === "number" && !batchFailed) {
+                marker = next;
+                try {
+                    await saveMaxPollingState(accountId, {
+                        marker,
+                        seenMessageIds: recentSeenMessageIds(),
+                    });
+                }
+                catch (err) {
+                    log?.warn?.(`[MAX] polling state persist failed: ${err?.message ?? err}`);
                 }
             }
         }
@@ -1020,8 +1222,40 @@ async function runMaxAccount(ctx) {
         return;
     }
     const handler = updateHandler;
-    const bot = initializeBot(account.token, account.apiBaseUrl, account.httpProxy);
+    const accountId = ctx.accountId ?? account.accountId ?? DEFAULT_ACCOUNT_ID;
+    const bot = initializeBot(account.token, account.apiBaseUrl, account.httpProxy, {
+        accountId,
+        markdown: account.markdown,
+    });
     statusSink({ running: true, lastStartAt: Date.now(), lastError: null });
+    // One consumer per bot (and per public webhook URL): two gateways polling
+    // the same bot or claiming the same callback URL would steal updates.
+    let releaseLease = null;
+    try {
+        let botUserId;
+        try {
+            const me = await bot.api.getMyInfo();
+            botUserId = me?.user_id != null ? Number(me.user_id) : undefined;
+        }
+        catch (err) {
+            log?.warn(`[MAX] getMyInfo failed before lease: ${err?.message ?? err}`);
+        }
+        const leases = [];
+        if (botUserId != null)
+            leases.push({ key: `bot:${botUserId}`, label: "bot" });
+        if (account.transport === "webhook" && account.webhookUrl) {
+            leases.push({ key: `url:${account.webhookUrl}`, label: "webhook URL" });
+        }
+        if (leases.length > 0) {
+            releaseLease = await acquireMaxConsumerLeases(leases);
+        }
+    }
+    catch (err) {
+        const message = err?.message ?? String(err);
+        statusSink({ running: false, lastError: message });
+        log?.error(`[MAX] ${message}`);
+        return;
+    }
     // Bot command menu (channels.max.commands) — best-effort, never fatal.
     if (Array.isArray(account.commands)) {
         try {
@@ -1029,6 +1263,7 @@ async function runMaxAccount(ctx) {
                 commands: account.commands,
                 apiBaseUrl: account.apiBaseUrl,
                 token: account.token,
+                accountId,
                 log,
             });
             log?.info(`[MAX] bot commands registered (${count})`);
@@ -1039,9 +1274,15 @@ async function runMaxAccount(ctx) {
     }
     let webhookActive = false;
     let stopWebhookWatchdog = null;
-    if (account.webhookUrl) {
+    if (account.transport === "webhook") {
+        if (!account.webhookUrl) {
+            const message = "MAX transport is webhook but webhookUrl is not configured";
+            statusSink({ running: false, lastError: message });
+            log?.error(`[MAX] ${message}`);
+            await releaseLease?.();
+            return;
+        }
         try {
-            await bot.api.getMyInfo();
             await subscribeMaxWebhook(account);
             webhookActive = true;
             stopWebhookWatchdog = startMaxWebhookWatchdog({ account, log });
@@ -1081,7 +1322,7 @@ async function runMaxAccount(ctx) {
                 const startedAt = Date.now();
                 await runPollingLoop({
                     bot,
-                    accountId: ctx.accountId,
+                    accountId,
                     token: account.token,
                     handler,
                     signal: ctx.abortSignal,
@@ -1119,6 +1360,7 @@ async function runMaxAccount(ctx) {
         stopWebhookWatchdog?.();
         ctx.abortSignal?.removeEventListener("abort", stopBot);
         stopBot();
+        await releaseLease?.().catch(() => { });
         statusSink({ running: false, lastStopAt: Date.now() });
     }
 }

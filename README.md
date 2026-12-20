@@ -14,6 +14,17 @@ Tested with OpenClaw **2026.12.16**, MAX Bot API v2 (`platform-api2.max.ru`) via
 ## Features
 
 - ✅ Two-way messaging (text, Markdown, 4000-char chunking; pipe tables in replies are auto-aligned into monospace blocks — MAX has no markdown table syntax)
+
+### 0.7.0 highlights
+
+- ✅ **Webhook durable journal + ordered queue** (up to 4 chats in parallel), completion tombstones, replay after restart, exclusive consumer lease per bot/webhook URL
+- ✅ **API hardening** — `success:false` on HTTP 200 detected, sanitized errors with MAX `code`, idempotency-aware retries (POST only on definite 429), `undici` 8.12.4 / `zod` 4.6.7
+- ✅ **SecretRef contract** (`token`/`botToken`/`webhookSecret`/`httpProxy`), `tokenFile`/`webhookSecretFile`, multi-account `channels.max.accounts.<id>` with per-account webhook routes
+- ✅ **Inbound recovery** (incomplete message refetch by mid, body-less `message_created` by timestamp), `mediaMaxMb` limit before download, safe media filenames and error markers without signed URLs
+- ✅ **Action gates** `channels.max.actions.*` incl. `delivery.pin`, `pin:false`, `sticker:false`, owner-only `admin` with preview + `maxConfirm`
+- ✅ **Comments API** (`threadId` = post mid), `read` (history/chat/members/admins/pins/permissions), `maxForward`, `maxShareUrl`, `maxFormat="html"`, `maxButtons` on edit/send, `/models` picker, owner `eventNotifications`
+- ✅ **MAX markdown dialect** (headings, rules, highlight, underline, width-aware tables + `markdown.tables`) and **progress status** `streaming: {mode:"progress"}` via core progress compositor
+- ✅ **CI** Node 24/26 matrix; schema snapshot 0.0.34
 - ✅ **MAX Bot API v2** — `platform-api2.max.ru` by default, bundled Минцифры CA certificates
 - ✅ Webhook (auto-subscription, `X-Max-Bot-Api-Secret` validation, immediate 200 ACK) + Long Polling fallback
 - ✅ **Correct per-chat sessions** — canonical OpenClaw session keys, session recording and last-route updates (context no longer resets between messages)

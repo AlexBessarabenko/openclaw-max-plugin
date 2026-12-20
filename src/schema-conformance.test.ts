@@ -33,7 +33,7 @@ type OpenApi = {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const schema = parse(
-  readFileSync(join(here, "__fixtures__", "max-schema-0.0.33.yaml"), "utf8"),
+  readFileSync(join(here, "__fixtures__", "max-schema-0.0.34.yaml"), "utf8"),
 ) as OpenApi;
 const schemas = schema.components.schemas;
 
@@ -52,11 +52,11 @@ function requiredOf(sub: Schema): string[] {
   return [...(sub.required ?? []), ...fromAllOf];
 }
 
-describe("MAX API schema conformance (0.0.33 snapshot)", () => {
+describe("MAX API schema conformance (0.0.34 snapshot)", () => {
   it("covers every update_type: handled or deliberately ignored", () => {
     const mapping = schemas.Update?.discriminator?.mapping ?? {};
     const schemaTypes = Object.keys(mapping).sort();
-    const ours = [...MAX_HANDLED_UPDATE_TYPES, ...MAX_IGNORED_UPDATE_TYPES].sort();
+    const ours = [...new Set([...MAX_HANDLED_UPDATE_TYPES, ...MAX_IGNORED_UPDATE_TYPES])].sort();
     expect(ours).toEqual(schemaTypes);
   });
 

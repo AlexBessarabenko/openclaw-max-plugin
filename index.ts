@@ -1,7 +1,34 @@
 import { timingSafeEqual } from "node:crypto";
 import { defineChannelPluginEntry } from "openclaw/plugin-sdk/channel-core";
 import { createTypingCallbacks } from "openclaw/plugin-sdk/channel-outbound";
-import { getBot, getMaxFetch, maxPlugin, normalizeMaxTarget, runOutsideInheritedRootWork, setMaxUpdateHandler, resolveGroupPolicyWarning, resolveMaxSendOptions, sendMaxMedia, resolveMaxUploadType, DEFAULT_ACCOUNT_ID, MAX_CHANNEL_ID } from "./channel.js";
+import {
+  getBot,
+  getMaxFetch,
+  maxPlugin,
+  normalizeMaxTarget,
+  runOutsideInheritedRootWork,
+  setMaxUpdateHandler,
+  resolveGroupPolicyWarning,
+  resolveMaxSendOptions,
+  sendMaxMedia,
+  sendMaxMessage,
+  resolveMaxUploadType,
+  resolveAccount,
+  listMaxAccountIds,
+  formatMaxOutboundText,
+  ensureBotForOutbound,
+  DEFAULT_ACCOUNT_ID,
+  MAX_CHANNEL_ID,
+  type ResolvedAccount,
+} from "./channel.js";
+import { maxApiRequest } from "./src/api.js";
+import { openMaxUpdateJournal, maxUpdateKey, type MaxUpdateJournal } from "./src/update-journal.js";
+import { MaxWebhookQueue } from "./src/consumers.js";
+import { sendMaxComment } from "./src/comments.js";
+import { recentMaxDialogs, upsertMaxChat, markMaxChatRemoved } from "./src/chat-registry.js";
+import { safeMaxMediaFilename } from "./src/media-temp.js";
+import { toMaxMarkdown, resolveMaxTableMode } from "./src/format.js";
+import { createMaxProgressDraft } from "./src/progress-draft.js";
 import { getAgentScopedMediaLocalRoots } from "openclaw/plugin-sdk/media-runtime";
 import {
   resolvePayloadKeyboardButtons,
@@ -18,7 +45,6 @@ import { isDuplicate } from "./src/dedup.js";
 import { acquireChatSendSlot } from "./src/send-limiter.js";
 import { decodeMaxPresentationCallback } from "./src/presentation.js";
 import { resolveMaxRuntimeControlCallback } from "./src/runtime-controls.js";
-import { alignMarkdownTables } from "./src/markdown-tables.js";
 import { rememberStickerCode } from "./src/stickers.js";
 import { groupChatAdmission } from "./src/chat-policy.js";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/channel-core";
@@ -37,6 +63,7 @@ function chunkText(text: string, limit: number): string[] {
 }
 
 type InboundFacts = {
+  accountId: string;
   messageId: string;
   text: string;
   senderId: string;
@@ -63,6 +90,10 @@ type InboundFacts = {
   replyToSenderIsBot?: boolean;
   /** body.markup elements (user_mention carries user_id / user_link="@username"). */
   markup?: any[];
+  /** comment_created: the channel post (mid) the comment belongs to. */
+  commentPostId?: string;
+  /** comment_created: comment mid (messageId may carry a synthetic suffix). */
+  commentId?: string;
 };
 
 /**
@@ -80,11 +111,12 @@ function noteOwnDraftMid(mid: string | null): void {
 }
 
 /** Normalize a raw MAX update (webhook or polling) into inbound facts. */
-function extractInboundFacts(update: any): InboundFacts | null {
+function extractInboundFacts(update: any, accountId: string = DEFAULT_ACCOUNT_ID): InboundFacts | null {
   const type = update?.update_type;
 
-  if ((type === "message_created" || type === "message_edited") && update.message) {
+  if ((type === "message_created" || type === "message_edited" || type === "comment_created") && update.message) {
     const isEdit = type === "message_edited";
+    const isComment = type === "comment_created";
     const m = update.message;
     const sender = m.sender ?? {};
     const recipient = m.recipient ?? {};
@@ -139,6 +171,7 @@ function extractInboundFacts(update: any): InboundFacts | null {
       // suffix keeps the edit from being swallowed by mid dedup.
       const editedTs = m.timestamp ?? update.timestamp ?? Date.now();
       return {
+        accountId,
         messageId: `${rawMid ?? `${chatId}:${body.seq ?? editedTs}`}_edited_${editedTs}`,
         text: text ? `[Edited]\n${text}` : "[Edited]",
         senderId: String(senderId),
@@ -153,17 +186,21 @@ function extractInboundFacts(update: any): InboundFacts | null {
       };
     }
 
+    const mid = body.mid ?? m.id ?? `${chatId}:${body.seq ?? m.timestamp ?? Date.now()}`;
+    const postId = isComment && recipient.post_id != null ? String(recipient.post_id) : undefined;
     return {
-      messageId: String(body.mid ?? m.id ?? `${chatId}:${body.seq ?? m.timestamp ?? Date.now()}`),
+      accountId,
+      messageId: isComment ? `comment:${mid}` : String(mid),
       text,
       senderId: String(senderId),
       senderName,
       senderIsBot: Boolean(sender.is_bot),
       chatId: String(chatId),
-      isGroup: (recipient.chat_type ?? m.chat_type ?? "dialog") !== "dialog",
+      isGroup: isComment ? false : (recipient.chat_type ?? m.chat_type ?? "dialog") !== "dialog",
       timestamp: m.timestamp,
-      attachments,
+      attachments: isComment ? undefined : attachments,
       markup,
+      ...(postId ? { commentPostId: postId, commentId: String(mid) } : {}),
       ...replyToSender,
     };
   }
@@ -175,6 +212,7 @@ function extractInboundFacts(update: any): InboundFacts | null {
     if (chatId == null || user.user_id == null) return null;
     const payload = typeof update.payload === "string" && update.payload ? ` ${update.payload}` : "";
     return {
+      accountId,
       messageId: `bot_started:${chatId}:${update.timestamp ?? Date.now()}`,
       text: `/start${payload}`,
       senderId: String(user.user_id),
@@ -214,6 +252,7 @@ function extractInboundFacts(update: any): InboundFacts | null {
       envelope?.kind === "callback" ? `callback_data: ${envelope.value}` : payload;
     const text = clipped ? `${displayPayload}\n[Button on: "${clipped}"]` : displayPayload;
     return {
+      accountId,
       messageId: `callback:${cb.callback_id}`,
       text,
       senderId: String(user.user_id),
@@ -252,17 +291,122 @@ function attachmentNeedsAuth(url: string): boolean {
   }
 }
 
-async function downloadAttachment(url: string, token?: string): Promise<Buffer> {
+async function downloadAttachment(url: string, token?: string, maxBytes = MAX_ATTACHMENT_BYTES, accountId = DEFAULT_ACCOUNT_ID): Promise<Buffer> {
   const headers =
     token && attachmentNeedsAuth(url) ? { Authorization: `Bearer ${token}` } : undefined;
   // SSRF-guarded; the size limit is enforced before/while buffering.
   const { buffer } = await downloadRemoteMedia({
     url,
-    fetchImpl: getMaxFetch(),
+    fetchImpl: getMaxFetch(accountId),
     headers,
-    maxBytes: MAX_ATTACHMENT_BYTES,
+    maxBytes,
   });
   return buffer;
+}
+
+/** Sanitized error text for logs: never leak signed attachment URLs. */
+function sanitizeMaxErrorForLog(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.replace(/https?:\/\/\S+/gi, "<url>").slice(0, 240);
+}
+
+function formatMegabytes(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function declaredAttachmentSize(att: any): number | undefined {
+  const raw = att?.payload?.size ?? att?.size;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function attachmentDisplayName(att: any, index: number): string {
+  const raw =
+    att?.payload?.filename ??
+    att?.filename ??
+    (att?.type === "audio" ? "voice.ogg" : `${att?.type ?? "file"}-${index + 1}`);
+  return safeMaxMediaFilename(raw, `file-${index + 1}`);
+}
+
+/** Refetch an incomplete dialog message; recover a body-less update by timestamp. */
+async function recoverMaxUpdate(
+  api: OpenClawPluginApi,
+  update: any,
+  token: string,
+  accountId: string,
+): Promise<void> {
+  if (update?.update_type !== "message_created") return;
+  const cfg = (api as any).runtime?.config?.current?.() ?? (api as any).config ?? {};
+  const account = resolveAccount(cfg, accountId);
+  const apiCtx = { fetchImpl: getMaxFetch(accountId), baseUrl: account.apiBaseUrl, token, accountId };
+  const hasContent = (m: any): boolean => {
+    if (!m) return false;
+    const text = m.body?.text ?? m.text;
+    const attachments = m.body?.attachments ?? m.attachments;
+    const linkContent = m.link?.message;
+    return Boolean(
+      (typeof text === "string" && text.trim()) ||
+        (Array.isArray(attachments) && attachments.length > 0) ||
+        (linkContent && (linkContent.text || (Array.isArray(linkContent.attachments) && linkContent.attachments.length > 0))),
+    );
+  };
+  const msg = update.message;
+  if (msg) {
+    const mid = msg.body?.mid ?? msg.id;
+    const incomplete = !msg.sender || !hasContent(msg);
+    if (!incomplete || msg.recipient?.chat_type !== "dialog" || mid == null) return;
+    try {
+      const fetched = await maxApiRequest<any>({
+        fetchImpl: apiCtx.fetchImpl,
+        baseUrl: apiCtx.baseUrl,
+        token,
+        method: "GET",
+        path: `/messages/${encodeURIComponent(String(mid))}`,
+      });
+      if (fetched && hasContent(fetched) && fetched.sender) {
+        update.message = fetched;
+        api.logger.info(`[MAX] incomplete message ${mid} refetched by mid`);
+      }
+    } catch (err) {
+      api.logger.warn(`[MAX] incomplete message ${mid} refetch failed: ${sanitizeMaxErrorForLog(err)}`);
+    }
+    return;
+  }
+  // message_created without a message body (large file, forwarded file): MAX
+  // names no chat, only the update timestamp. Search recent admitted dialogs.
+  if (typeof update.timestamp !== "number") return;
+  const dialogs = recentMaxDialogs(accountId, 3);
+  const deadline = Date.now() + 10_000;
+  for (const chatId of dialogs) {
+    const left = deadline - Date.now();
+    if (left <= 0) break;
+    try {
+      const res = await maxApiRequest<any>({
+        fetchImpl: apiCtx.fetchImpl,
+        baseUrl: apiCtx.baseUrl,
+        token,
+        method: "GET",
+        path: "/messages",
+        query: { chat_id: chatId, count: 10 },
+        timeoutMs: Math.min(left, 5000),
+      });
+      const messages = Array.isArray(res?.messages) ? res.messages : [];
+      const found = messages.find(
+        (m: any) =>
+          m?.timestamp === update.timestamp &&
+          m?.body?.mid &&
+          m?.sender?.is_bot !== true,
+      );
+      if (found) {
+        update.message = found;
+        api.logger.info(`[MAX] body-less message_created recovered by timestamp: ${found.body.mid} in chat ${chatId}`);
+        return;
+      }
+    } catch (err) {
+      api.logger.warn(`[MAX] message recovery lookup in chat ${chatId} failed: ${sanitizeMaxErrorForLog(err)}`);
+    }
+  }
+  api.logger.warn("[MAX] message_created without a message body could not be recovered");
 }
 
 /**
@@ -348,6 +492,11 @@ async function buildTextAndMedia(
   const rt = (api as any).runtime?.channel;
   const media: MediaFact[] = [];
   let text = facts.text;
+  const factsAccountId = facts.accountId ?? DEFAULT_ACCOUNT_ID;
+  const cfgNow = (api as any).runtime?.config?.current?.() ?? (api as any).config ?? {};
+  const accountNow = resolveAccount(cfgNow, factsAccountId);
+  const mediaLimitMb = accountNow.mediaMaxMb ?? Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024));
+  const mediaLimitBytes = mediaLimitMb * 1024 * 1024;
 
   const attachments = facts.attachments ?? [];
   if (attachments.length > MAX_INBOUND_ATTACHMENTS) {
@@ -356,7 +505,20 @@ async function buildTextAndMedia(
     );
   }
 
-  for (const att of attachments.slice(0, MAX_INBOUND_ATTACHMENTS)) {
+  outer: for (let attIndex = 0; attIndex < Math.min(attachments.length, MAX_INBOUND_ATTACHMENTS); attIndex++) {
+    const att = attachments[attIndex];
+    const safeName = attachmentDisplayName(att, attIndex);
+    const declaredSize = declaredAttachmentSize(att);
+    const downloadable =
+      att?.type === "image" || att?.type === "video" || att?.type === "audio" || att?.type === "file";
+    if (downloadable && declaredSize != null && declaredSize > mediaLimitBytes) {
+      const marker =
+        att.type === "file"
+          ? `[file: ${safeName}, ${formatMegabytes(declaredSize)} — не загружен: превышает лимит ${mediaLimitMb} MB]`
+          : `[${att.type}: ${safeName} — не загружен: превышает лимит ${mediaLimitMb} MB]`;
+      text = text ? `${text}\n${marker}` : marker;
+      continue outer;
+    }
     // Stickers: no downloadable media — cache the code per chat (so the agent
     // can resend it) and surface it to the agent as a text marker.
     if (att?.type === "sticker") {
@@ -440,7 +602,7 @@ async function buildTextAndMedia(
           : null;
       try {
         const buf = await withTransientRetry(() =>
-          downloadAttachment(url, att?.payload?.token ?? token),
+          downloadAttachment(url, att?.payload?.token ?? token, mediaLimitBytes, factsAccountId),
         );
         if (!rt?.media?.saveMediaBuffer) {
           if (serverTranscript) {
@@ -459,7 +621,7 @@ async function buildTextAndMedia(
           audioContentType,
           "inbound",
           undefined,
-          att?.payload?.filename,
+          safeName,
         );
         const transcript =
           serverTranscript ??
@@ -475,8 +637,9 @@ async function buildTextAndMedia(
           transcribed: Boolean(transcript),
         });
       } catch (err: any) {
-        api.logger.warn(`[MAX] audio attachment handling failed: ${err.message}`);
-        media.push({ url, contentType: audioContentType, kind: "audio" });
+        api.logger.warn(`[MAX] audio attachment handling failed (${safeName}): ${sanitizeMaxErrorForLog(err)}`);
+        const marker = `[audio: ${safeName} — не загружен: ошибка загрузки]`;
+        text = text ? `${text}\n${marker}` : marker;
       }
       continue;
     }
@@ -487,16 +650,18 @@ async function buildTextAndMedia(
 
     const contentType = attachmentContentType(att);
     try {
-      const buf = await downloadAttachment(url, att?.payload?.token ?? token);
+      const buf = await downloadAttachment(url, att?.payload?.token ?? token, mediaLimitBytes, factsAccountId);
       if (rt?.media?.saveMediaBuffer) {
-        const saved = await rt.media.saveMediaBuffer(buf, contentType, "inbound", undefined, att?.payload?.filename);
+        const saved = await rt.media.saveMediaBuffer(buf, contentType, "inbound", undefined, safeName);
         media.push({ path: saved.path, url: saved.path, contentType: saved.contentType ?? contentType, kind });
       } else {
         media.push({ url, contentType, kind });
       }
     } catch (err: any) {
-      api.logger.warn(`[MAX] attachment download failed: ${err.message}`);
-      media.push({ url, contentType, kind });
+      api.logger.warn(`[MAX] ${kind} attachment download failed (${safeName}): ${sanitizeMaxErrorForLog(err)}`);
+      const label = kind === "document" ? "file" : kind;
+      const marker = `[${label}: ${safeName} — не загружен: ошибка загрузки]`;
+      text = text ? `${text}\n${marker}` : marker;
     }
   }
 
@@ -513,11 +678,13 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
 
   const { text, media } = await buildTextAndMedia(api, facts, token);
   const { chatId, senderId, senderName, isGroup } = facts;
+  const inboundAccountId = facts.accountId ?? DEFAULT_ACCOUNT_ID;
+  const currentCfg = (api as any).runtime?.config?.current?.() ?? (api as any).config ?? {};
+  const inboundAccount = resolveAccount(currentCfg, inboundAccountId);
 
   // Inbound log is metadata-only by default; channels.max.logInboundPreview
   // opts back into a 50-char text preview for debugging.
-  const logInboundPreview =
-    (api as any).runtime?.config?.current?.()?.channels?.[MAX_CHANNEL_ID]?.logInboundPreview === true;
+  const logInboundPreview = inboundAccount.logInboundPreview === true;
   api.logger.info(
     `[MAX] inbound: chat=${chatId} type=${isGroup ? "group" : "direct"} from=${senderId}` +
       (logInboundPreview ? ` preview="${text.substring(0, 50)}"` : ` chars=${text.length}`)
@@ -525,7 +692,7 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
 
   await rt.inbound.run({
     channel: MAX_CHANNEL_ID,
-    accountId: DEFAULT_ACCOUNT_ID,
+    accountId: inboundAccountId,
     raw: facts,
     adapter: {
       ingest: (raw: InboundFacts) => ({
@@ -543,7 +710,7 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
         const route = rt.routing.resolveAgentRoute({
           cfg,
           channel: MAX_CHANNEL_ID,
-          accountId: DEFAULT_ACCOUNT_ID,
+          accountId: inboundAccountId,
           peer: { kind: isGroup ? "group" : "direct", id: isGroup ? chatId : senderId },
         });
 
@@ -554,7 +721,7 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
           sessionKey = rt.routing.buildAgentSessionKey({
             agentId: route.agentId,
             channel: MAX_CHANNEL_ID,
-            accountId: route.accountId,
+            accountId: inboundAccountId,
             peer: { kind: "direct", id: senderId },
             dmScope: "per-account-channel-peer",
             identityLinks: cfg.session?.identityLinks,
@@ -563,9 +730,11 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
 
         const storePath = rt.session.resolveStorePath(cfg.session?.store, { agentId: route.agentId });
 
+        const commentSessionSuffix = facts.commentPostId ? `:comment:${chatId}:${facts.commentPostId}` : "";
+        if (commentSessionSuffix) sessionKey = `${sessionKey}${commentSessionSuffix}`;
         const ctxPayload = rt.inbound.buildContext({
           channel: MAX_CHANNEL_ID,
-          accountId: route.accountId,
+          accountId: inboundAccountId,
           provider: "max",
           surface: "max",
           messageId: facts.messageId,
@@ -591,7 +760,15 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
             bodyForAgent: text,
             commandBody: text,
           },
-          access: { commands: { authorized: false, useAccessGroups: false, allowTextCommands: true } },
+          access: {
+            commands: {
+              authorized: resolveAccount(cfg, inboundAccountId).allowFrom
+                .map((id) => normalizeMaxTarget(String(id)).replace(/^user:/i, ""))
+                .includes(String(senderId)),
+              useAccessGroups: false,
+              allowTextCommands: true,
+            },
+          },
           media: media.length > 0 ? media : undefined,
         });
 
@@ -600,10 +777,10 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
         // first typing tick; the typing keepalive must not repeat it.
         let markSeenSent = false;
         const sendTyping = async () => {
-          const bot = getBot();
+          const bot = getBot(inboundAccountId);
           // sendAction needs a real chat id — no chat exists on the user-target path
-          if (bot && replyUserId == null) {
-            if (!markSeenSent && (cfg.channels as any)?.[MAX_CHANNEL_ID]?.markSeen !== false) {
+          if (bot && replyUserId == null && !facts.commentPostId) {
+            if (!markSeenSent && accountMarkSeen !== false) {
               markSeenSent = true;
               bot.api.sendAction(Number(chatId), "mark_seen" as any).catch(() => {});
             }
@@ -622,8 +799,21 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
           text: string,
           extra?: Record<string, unknown>,
         ): Promise<any> => {
-          // MAX markdown has no table syntax — align pipe tables to monospace.
-          if (extra?.format === "markdown") text = alignMarkdownTables(text);
+          if (facts.commentPostId) {
+            const format = extra?.format === "html" ? "html" : "markdown";
+            return sendMaxComment(
+              {
+                fetchImpl: getMaxFetch(inboundAccountId),
+                apiBaseUrl: resolveAccount(cfg, inboundAccountId).apiBaseUrl,
+                token,
+                disableLinkPreview: resolveAccount(cfg, inboundAccountId).disableLinkPreview,
+              },
+              facts.commentPostId,
+              text,
+              { format },
+            ).then((mid) => ({ message: { body: { mid } } }));
+          }
+          if (extra?.format === "markdown") text = formatMaxOutboundText(text, resolveAccount(cfg, inboundAccountId).markdown, bot);
           return replyUserId != null
             ? acquireChatSendSlot(`user:${replyUserId}`).then(() =>
                 bot.api.sendMessageToUser(replyUserId, text, extra as any),
@@ -634,7 +824,16 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
         };
 
         // --- Draft streaming: cumulative partial replies edit one draft message ---
-        const streamingEnabled = (cfg.channels as any)?.[MAX_CHANNEL_ID]?.streaming !== false;
+        const accountMarkSeen = resolveAccount(cfg, inboundAccountId).markSeen;
+        const streamingSetting = resolveAccount(cfg, inboundAccountId).streaming;
+        const progressMode =
+          !facts.commentPostId &&
+          Boolean(streamingSetting && typeof streamingSetting === "object" && (streamingSetting as any).mode === "progress");
+        const streamingEnabled =
+          !facts.commentPostId &&
+          !progressMode &&
+          streamingSetting !== false &&
+          !(streamingSetting && typeof streamingSetting === "object" && (streamingSetting as any).mode === "off");
         const ttsAuto = String(
           (cfg as any)?.tts?.auto ?? (cfg as any)?.messages?.tts?.auto ?? "",
         ).toLowerCase();
@@ -663,11 +862,11 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
           attachments?: MaxInlineKeyboardAttachment[],
         ): Promise<void> => {
           draft.chain = draft.chain.then(async () => {
-            const bot = getBot();
+            const bot = getBot(inboundAccountId);
             if (!bot || !draft.mid) return;
             try {
               await bot.api.editMessage(draft.mid, {
-                text: alignMarkdownTables(text),
+                text: formatMaxOutboundText(text, resolveAccount(cfg, inboundAccountId).markdown, bot),
                 format: "markdown",
                 ...(attachments ? { attachments } : {}),
               });
@@ -688,10 +887,10 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
           return draft.chain;
         };
         const onPartialReply = async (payload: any): Promise<boolean> => {
-          if (!streamingEnabled || voiceTurnExpected) return false;
+          if (progressMode || !streamingEnabled || voiceTurnExpected) return false;
           const text = typeof payload?.text === "string" ? payload.text : "";
           if (!text.trim()) return false;
-          const bot = getBot();
+          const bot = getBot(inboundAccountId);
           if (!bot) return false;
           draft.accumulated = text;
           const preview = text.slice(0, MAX_TEXT_LIMIT - 2) + " …";
@@ -713,9 +912,33 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
           return true;
         };
 
+        const topSection = (cfg as any)?.channels?.[MAX_CHANNEL_ID] ?? {};
+        const namedSection =
+          inboundAccountId !== DEFAULT_ACCOUNT_ID
+            ? (topSection?.accounts?.[inboundAccountId] ?? {})
+            : {};
+        const rawAccountSection = { ...topSection, ...namedSection };
+        const progress =
+          progressMode && replyUserId == null && !facts.commentPostId
+            ? createMaxProgressDraft({
+                bot: getBot(inboundAccountId),
+                chatId: String(chatId),
+                sendChatId: Number(chatId),
+                accountId: inboundAccountId,
+                entry: rawAccountSection as any,
+                log: api.logger,
+              })
+            : null;
+        let progressClosed = false;
+        const closeProgress = async (failed = false) => {
+          if (!progress || progressClosed) return;
+          progressClosed = true;
+          await progress.close({ failed }).catch(() => {});
+        };
+
         return {
           channel: MAX_CHANNEL_ID,
-          accountId: route.accountId,
+          accountId: inboundAccountId,
           routeSessionKey: sessionKey,
           storePath,
           ctxPayload,
@@ -730,8 +953,9 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
             onRecordError: (err: unknown) =>
               api.logger.warn(`[MAX] session record failed: ${(err as Error)?.message ?? err}`),
           },
-          runDispatch: () =>
-            rt.reply.dispatchReplyWithBufferedBlockDispatcher({
+          runDispatch: async () => {
+            try {
+              return await rt.reply.dispatchReplyWithBufferedBlockDispatcher({
               ctx: ctxPayload,
               cfg,
               dispatcherOptions: {
@@ -744,7 +968,8 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
                   maxDurationMs: 120000,
                 }),
                 deliver: async (payload: any) => {
-                  const bot = getBot();
+                  await closeProgress(payload?.isError === true);
+                  const bot = getBot(inboundAccountId);
                   const out = typeof payload?.text === "string" ? payload.text : "";
                   if (!bot) return undefined;
                   // Inline keyboard: explicit channelData.maxInlineKeyboard
@@ -812,6 +1037,7 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
                   }
                   const includesAudio = deliverMediaUrls.some(isAudioMedia);
                   const sendReplyMedia = async (): Promise<string[]> => {
+                    if (facts.commentPostId) return [];
                     const ids: string[] = [];
                     const to = replyUserId != null ? `user:${replyUserId}` : String(chatId);
                     for (const mediaUrl of deliverMediaUrls) {
@@ -870,7 +1096,8 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
                   if ((!sendText || !out.trim()) && deliverMediaUrls.length === 0) return undefined;
                   const messageIds: string[] = [];
                   if (sendText && out.trim()) {
-                    const chunks = chunkText(out, MAX_TEXT_LIMIT);
+                    const formattedOut = formatMaxOutboundText(out, resolveAccount(cfg, inboundAccountId).markdown, bot);
+                    const chunks = chunkText(formattedOut, MAX_TEXT_LIMIT);
                     for (let i = 0; i < chunks.length; i++) {
                       const chunk = chunks[i];
                       // Keyboard goes on the last chunk — the final message.
@@ -901,8 +1128,12 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
                   api.logger.error(`[MAX] reply dispatch error: ${err?.message ?? err}`);
                 },
               },
-              replyOptions: { onPartialReply },
-            }),
+              replyOptions: { ...(progress?.replyOptions ?? {}), onPartialReply },
+            });
+            } finally {
+              await closeProgress();
+            }
+          },
         };
       },
     },
@@ -916,12 +1147,12 @@ async function runInbound(api: OpenClawPluginApi, facts: InboundFacts, token: st
  * onto the SDK vocabulary: "closed" → "disabled"; unset → "allowlist"
  * (matches the security.dm defaultPolicy the plugin reports to core).
  */
-async function checkDmAccess(api: OpenClawPluginApi, facts: InboundFacts): Promise<boolean> {
+async function checkDmAccess(api: OpenClawPluginApi, facts: InboundFacts, accountId: string): Promise<boolean> {
   if (facts.isGroup) return true;
   const rt = (api as any).runtime;
   const cfg = rt?.config?.current?.() ?? (api as any).config ?? {};
-  const section = (cfg as any)?.channels?.[MAX_CHANNEL_ID] ?? {};
-  const rawPolicy = section.dmPolicy ?? "allowlist";
+  const account = resolveAccount(cfg, accountId);
+  const rawPolicy = account.dmPolicy ?? "allowlist";
   const dmPolicy = rawPolicy === "closed" ? "disabled" : rawPolicy;
   if (dmPolicy === "open") return true;
 
@@ -930,7 +1161,7 @@ async function checkDmAccess(api: OpenClawPluginApi, facts: InboundFacts): Promi
     storeAllowFrom =
       (await rt?.channel?.pairing?.readAllowFromStore?.({
         channel: MAX_CHANNEL_ID,
-        accountId: DEFAULT_ACCOUNT_ID,
+        accountId,
       })) ?? [];
   } catch (err: any) {
     api.logger.warn(`[MAX] pairing allowlist read failed: ${err?.message ?? err}`);
@@ -939,7 +1170,7 @@ async function checkDmAccess(api: OpenClawPluginApi, facts: InboundFacts): Promi
   const { decision, reason } = resolveDmGroupAccessWithLists({
     isGroup: false,
     dmPolicy,
-    allowFrom: section.allowFrom ?? [],
+    allowFrom: account.allowFrom ?? [],
     storeAllowFrom,
     isSenderAllowed: (allowFrom) =>
       allowFrom.some(
@@ -959,9 +1190,9 @@ async function checkDmAccess(api: OpenClawPluginApi, facts: InboundFacts): Promi
       const pairing = createChannelPairingController({
         core: rt,
         channel: MAX_CHANNEL_ID,
-        accountId: DEFAULT_ACCOUNT_ID,
+        accountId,
       });
-      const bot = getBot();
+      const bot = getBot(accountId);
       await pairing.issueChallenge({
         senderId: String(facts.senderId),
         senderIdLine: `maxUserId: ${facts.senderId}`,
@@ -988,21 +1219,33 @@ function escapeRegExp(s: string): string {
  * Fetched lazily via getBot() on first use — through the exported getter so
  * tests and re-initialization both see the current bot.
  */
-let botIdentity: { userId?: number; username?: string } | null = null;
-let botIdentityPromise: Promise<{ userId?: number; username?: string }> | null = null;
+const botIdentities = new Map<string, { userId?: number; username?: string }>();
+const botIdentityPromises = new Map<string, Promise<{ userId?: number; username?: string }>>();
 
-async function ensureBotIdentity(): Promise<{ userId?: number; username?: string }> {
-  if (botIdentity) return botIdentity;
-  botIdentityPromise ??= (async () => {
-    try {
-      const me = await getBot()?.api.getMyInfo();
-      botIdentity = { userId: (me as any)?.user_id, username: (me as any)?.username };
-    } catch {
-      botIdentity = {};
-    }
-    return botIdentity;
-  })();
-  return botIdentityPromise;
+export function resetMaxBotIdentityForTests(): void {
+  botIdentities.clear();
+  botIdentityPromises.clear();
+}
+
+async function ensureBotIdentity(accountId: string = DEFAULT_ACCOUNT_ID): Promise<{ userId?: number; username?: string }> {
+  const cached = botIdentities.get(accountId);
+  if (cached) return cached;
+  let pending = botIdentityPromises.get(accountId);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        const me = await getBot(accountId)?.api.getMyInfo();
+        const identity = { userId: (me as any)?.user_id, username: (me as any)?.username };
+        botIdentities.set(accountId, identity);
+        return identity;
+      } catch {
+        botIdentities.set(accountId, {});
+        return {};
+      }
+    })();
+    botIdentityPromises.set(accountId, pending);
+  }
+  return pending;
 }
 
 /**
@@ -1019,17 +1262,23 @@ async function ensureBotIdentity(): Promise<{ userId?: number; username?: string
  *   (message_callback) are interactions with the bot's own message and always
  *   count as a mention.
  */
-async function checkGroupAccess(api: OpenClawPluginApi, facts: InboundFacts): Promise<boolean> {
+async function checkGroupAccess(api: OpenClawPluginApi, facts: InboundFacts, accountId: string): Promise<boolean> {
   if (!facts.isGroup) return true;
   const rt = (api as any).runtime;
   const cfg = rt?.config?.current?.() ?? (api as any).config ?? {};
-  const section = (cfg as any)?.channels?.[MAX_CHANNEL_ID] ?? {};
+  const account = resolveAccount(cfg, accountId);
+  const section: Record<string, any> = {
+    groupPolicy: account.groupPolicy,
+    groups: account.groups ?? {},
+    groupAllowFrom: account.groupAllowFrom ?? [],
+    requireMention: account.requireMention,
+  };
   const drop = (reason: string) => {
     api.logger.info(`[MAX] group message dropped: ${reason} (chat=${facts.chatId})`);
     return false;
   };
 
-  const admission = groupChatAdmission(cfg, facts.chatId);
+  const admission = groupChatAdmission(cfg, facts.chatId, accountId);
   if (!admission.admitted) return drop(admission.reason);
 
   const groupPolicy: string = section.groupPolicy ?? "open";
@@ -1060,7 +1309,7 @@ async function checkGroupAccess(api: OpenClawPluginApi, facts: InboundFacts): Pr
   // Reply to one of the bot's messages counts as a mention (Telegram-style).
   if (facts.replyToSenderIsBot) return true;
 
-  const identity = await ensureBotIdentity();
+  const identity = await ensureBotIdentity(accountId);
   if (
     facts.replyToSenderId &&
     identity.userId != null &&
@@ -1089,34 +1338,34 @@ async function checkGroupAccess(api: OpenClawPluginApi, facts: InboundFacts): Pr
 }
 
 /**
- * Update types defined by the MAX API schema that this channel deliberately
- * does not handle (chat-administration and comment-thread events). Anything
- * not in this list and not handled is an unknown type worth a debug note.
+ * Update types defined by the MAX API schema that are consumed by the
+ * event-notification/registry layer (not by the agent pipeline).
  */
 export const MAX_IGNORED_UPDATE_TYPES = [
+  "bot_stopped",
+  "user_added",
+  "user_removed",
+  "dialog_cleared",
+  "dialog_muted",
+  "dialog_unmuted",
+] as const;
+
+/** Update types this channel handles. */
+export const MAX_HANDLED_UPDATE_TYPES = [
+  "message_created",
+  "message_edited",
+  "message_callback",
+  "bot_started",
   "message_removed",
   "comment_created",
   "comment_edited",
   "comment_removed",
   "bot_added",
   "bot_removed",
-  "user_added",
-  "user_removed",
-  "bot_started",
-  "bot_stopped",
-  "dialog_cleared",
-  "dialog_removed",
-  "dialog_muted",
-  "dialog_unmuted",
   "chat_title_changed",
   "bot_admin_permissions_changed",
-] as const;
-
-/** Update types this channel processes in extractInboundFacts. */
-export const MAX_HANDLED_UPDATE_TYPES = [
-  "message_created",
-  "message_edited",
-  "message_callback",
+  "dialog_removed",
+  ...MAX_IGNORED_UPDATE_TYPES,
 ] as const;
 
 const loggedIgnoredUpdateTypes = new Set<string>();
@@ -1128,20 +1377,263 @@ function noteIgnoredUpdateType(api: OpenClawPluginApi, type: unknown): void {
   api.logger.debug?.(`[MAX] ignored update type: ${type}`);
 }
 
+const MAX_MODERATION_EVENTS = new Set([
+  "message_removed",
+  "comment_removed",
+  "bot_removed",
+  "bot_stopped",
+  "dialog_removed",
+  "dialog_cleared",
+  "user_removed",
+  "bot_admin_permissions_changed",
+]);
+
+/** Send a private owner notification (eventNotifications, off by default). */
+async function notifyMaxOwner(
+  api: OpenClawPluginApi,
+  account: ResolvedAccount,
+  accountId: string,
+  eventType: string,
+  chatId: string | undefined,
+  text: string,
+): Promise<void> {
+  const ev = account.eventNotifications;
+  if (!ev || ev.ownerUserId == null) return;
+  const types = Array.isArray(ev.types) ? ev.types : Array.isArray(ev.events) ? ev.events : undefined;
+  if (types && !types.includes(eventType) && !types.includes("*")) return;
+  if (Array.isArray(ev.chats) && ev.chats.length > 0 && (!chatId || !ev.chats.map(String).includes(chatId))) return;
+  const owner = Number(String(ev.ownerUserId).replace(/^user:/i, ""));
+  if (!Number.isFinite(owner)) return;
+  const bot = getBot(accountId);
+  if (!bot) return;
+  try {
+    await acquireChatSendSlot(`user:${owner}`);
+    await bot.api.sendMessageToUser(owner, text, { format: "markdown" });
+  } catch (err: any) {
+    api.logger.warn(`[MAX] owner notification failed: ${sanitizeMaxErrorForLog(err)}`);
+  }
+}
+
+const EVENT_UPDATE_TYPES = new Set([
+  "message_removed",
+  "comment_edited",
+  "comment_removed",
+  "bot_added",
+  "bot_removed",
+  "chat_title_changed",
+  "bot_admin_permissions_changed",
+  "dialog_cleared",
+  "dialog_removed",
+  "dialog_muted",
+  "dialog_unmuted",
+  "user_added",
+  "user_removed",
+  "bot_stopped",
+]);
+
+/** Handle non-message updates: chat registry, moderation logs and owner notices. */
+async function handleMaxEventUpdate(
+  api: OpenClawPluginApi,
+  update: any,
+  token: string,
+  accountId: string,
+): Promise<boolean> {
+  const type = update?.update_type;
+  if (typeof type !== "string" || !EVENT_UPDATE_TYPES.has(type)) return false;
+  const cfg = (api as any).runtime?.config?.current?.() ?? (api as any).config ?? {};
+  const account = resolveAccount(cfg, accountId);
+  const chatIdRaw = update?.chat_id ?? update?.message?.recipient?.chat_id ?? update?.chat?.chat_id;
+  const chatId = chatIdRaw != null ? String(chatIdRaw) : undefined;
+
+  if (type === "bot_added" || type === "chat_title_changed") {
+    if (chatId && Number.isFinite(Number(chatId))) {
+      const chatType: "dialog" | "chat" | "channel" =
+        update?.chat_type === "channel"
+          ? "channel"
+          : update?.chat_type === "chat"
+            ? "chat"
+            : Number(chatId) < 0
+              ? "chat"
+              : "dialog";
+      const title =
+        typeof update?.title === "string"
+          ? update.title
+          : typeof update?.chat?.title === "string"
+            ? update.chat.title
+            : undefined;
+      await upsertMaxChat(accountId, { chatId: Number(chatId), type: chatType, title }).catch(() => {});
+    }
+    if (type === "bot_added") {
+      api.logger.info(`[MAX] bot added to chat ${chatId ?? "?"}`);
+      await notifyMaxOwner(api, account, accountId, type, chatId, `🤖 Бот добавлен в чат ${chatId ?? "?"}`);
+    }
+    return true;
+  }
+
+  if (type === "bot_removed" || type === "dialog_removed" || type === "dialog_cleared") {
+    if (chatId && Number.isFinite(Number(chatId))) {
+      await markMaxChatRemoved(accountId, Number(chatId)).catch(() => {});
+    }
+    api.logger.info(`[MAX] chat removed/cleared: ${type} ${chatId ?? ""}`.trim());
+    await notifyMaxOwner(api, account, accountId, type, chatId, `🚪 Событие в MAX: ${type}, чат ${chatId ?? "?"}`);
+    return true;
+  }
+
+  if (type === "bot_admin_permissions_changed") {
+    const perms = Array.isArray(update?.permissions) ? update.permissions.join(",") : "?";
+    api.logger.warn(`[MAX] bot admin permissions changed: chat=${chatId ?? "?"} permissions=${perms}`);
+    await notifyMaxOwner(
+      api,
+      account,
+      accountId,
+      type,
+      chatId,
+      `🛡 Права администратора бота изменены в чате ${chatId ?? "?"}: ${perms}`,
+    );
+    return true;
+  }
+
+  if (type === "message_removed" || type === "comment_removed") {
+    if (MAX_MODERATION_EVENTS.has(type)) {
+      const what = type === "message_removed" ? "сообщение" : "комментарий";
+      const mid = update?.message_id ?? update?.comment_id ?? "?";
+      api.logger.info(`[MAX] ${type}: chat=${chatId ?? "?"} id=${mid}`);
+      await notifyMaxOwner(
+        api,
+        account,
+        accountId,
+        type,
+        chatId,
+        `🧹 Удалено ${what} в чате ${chatId ?? "?"} (id ${mid})`,
+      );
+    }
+    return true;
+  }
+
+  if (type === "comment_edited") return true;
+
+  if (type === "user_added" || type === "user_removed") {
+    await notifyMaxOwner(api, account, accountId, type, chatId, `👥 ${type} в чате ${chatId ?? "?"}`);
+    return true;
+  }
+  if (type === "bot_stopped") {
+    await notifyMaxOwner(api, account, accountId, type, chatId, `⏸ Бот остановлен в чате ${chatId ?? "?"}`);
+    return true;
+  }
+  // Remaining event types in EVENT_UPDATE_TYPES (dialog_muted/unmuted).
+  return true;
+}
+
+/** `/models` menu: inline keyboard with callback payloads `mxmodel:<model>`. */
+async function sendMaxModelsMenu(
+  api: OpenClawPluginApi,
+  facts: InboundFacts,
+  token: string,
+  accountId: string,
+): Promise<boolean> {
+  const cfg = (api as any).runtime?.config?.current?.() ?? (api as any).config ?? {};
+  const account = resolveAccount(cfg, accountId);
+  const bot = getBot(accountId);
+  if (!bot) return false;
+  const defaults = cfg?.agents?.defaults ?? {};
+  const allowed: string[] = Array.isArray(defaults?.modelPolicy?.allow)
+    ? defaults.modelPolicy.allow.filter((m: unknown): m is string => typeof m === "string")
+    : [];
+  const configured = defaults?.models && typeof defaults.models === "object" ? Object.keys(defaults.models) : [];
+  const models = [...new Set(allowed.length > 0 ? allowed : configured)].slice(0, 30);
+  if (models.length === 0) return false;
+  const rows: Array<Array<{ text: string; payload: string }>> = [];
+  for (let i = 0; i < models.length; i += 2) {
+    rows.push(
+      models.slice(i, i + 2).map((m) => {
+        const alias = defaults?.models?.[m]?.alias;
+        return { text: String(alias || m), payload: `mxmodel:${m}` };
+      }),
+    );
+  }
+  const keyboard = toInlineKeyboardAttachment(rows as any);
+  const text = "Выберите модель:";
+  try {
+    if (facts.replyTarget) {
+      const userId = Number(facts.replyTarget.replace(/^max:user:/i, ""));
+      await acquireChatSendSlot(`user:${userId}`);
+      await bot.api.sendMessageToUser(userId, text, { attachments: [keyboard as any] });
+    } else {
+      await acquireChatSendSlot(`chat:${facts.chatId}`);
+      await bot.api.sendMessageToChat(Number(facts.chatId), text, { attachments: [keyboard as any] });
+    }
+    return true;
+  } catch (err: any) {
+    api.logger.warn(`[MAX] models menu failed: ${sanitizeMaxErrorForLog(err)}`);
+    return false;
+  }
+}
+
 /** Shared update handler for webhook and polling transports. */
-export async function handleUpdate(api: OpenClawPluginApi, update: any, token: string): Promise<void> {  const facts = extractInboundFacts(update);
+export async function handleUpdate(
+  api: OpenClawPluginApi,
+  update: any,
+  token: string,
+  accountId: string = DEFAULT_ACCOUNT_ID,
+): Promise<void> {
+  const type = update?.update_type;
+  const cfgNow = (api as any).runtime?.config?.current?.() ?? (api as any).config ?? {};
+  const accountNow = resolveAccount(cfgNow, accountId);
+
+  // Stale events (after downtime) must not trigger new turns.
+  if (
+    accountNow.maxEventAgeMinutes != null &&
+    accountNow.maxEventAgeMinutes > 0 &&
+    typeof update?.timestamp === "number" &&
+    (type === "message_created" || type === "bot_started" || type === "comment_created")
+  ) {
+    const ageMs = Date.now() - update.timestamp;
+    if (ageMs > accountNow.maxEventAgeMinutes * 60_000) {
+      api.logger.info(`[MAX] stale update ignored: type=${type} age=${Math.round(ageMs / 1000)}s`);
+      return;
+    }
+  }
+
+  await recoverMaxUpdate(api, update, token, accountId);
+
+  if (await handleMaxEventUpdate(api, update, token, accountId)) return;
+
+  let facts = extractInboundFacts(update, accountId);
   if (!facts) {
-    noteIgnoredUpdateType(api, update?.update_type);
+    noteIgnoredUpdateType(api, type);
     return;
   }
 
   // Loop protection: never react to other bots (or our own echo)
   if (facts.senderIsBot) return;
 
+  // Model picker callback: turn the press into the regular `/model <id>` command.
+  if (facts.callbackId && facts.callbackPayload?.startsWith("mxmodel:")) {
+    const bot = getBot(accountId);
+    const model = facts.callbackPayload.slice("mxmodel:".length);
+    if (bot) {
+      try {
+        await bot.api.answerOnCallback(facts.callbackId, { notification: "Модель выбрана" });
+      } catch (err: any) {
+        api.logger.warn(`[MAX] answerOnCallback failed: ${err?.message ?? err}`);
+      }
+    }
+    facts = {
+      ...facts,
+      messageId: `callback:${facts.callbackId}:model`,
+      text: `/model ${model}`,
+      callbackId: undefined,
+      callbackPayload: undefined,
+    };
+  }
+
   if (isDuplicate(facts.messageId)) {
     api.logger.info(`[MAX] duplicate message ${facts.messageId} ignored`);
     return;
   }
+
+  // Comments follow group access/mention rules for the channel chat.
+  if (facts.commentPostId) facts.isGroup = true;
 
   // Operator controls (approval / ask_user buttons on presentation keyboards)
   // resolve through the canonical gateway runtimes and never enter the agent
@@ -1150,14 +1642,14 @@ export async function handleUpdate(api: OpenClawPluginApi, update: any, token: s
   if (facts.callbackId && facts.callbackPayload) {
     const control = decodeMaxPresentationCallback(facts.callbackPayload);
     if (control?.kind === "approval" || control?.kind === "question") {
-      const bot = getBot();
+      const bot = getBot(accountId);
       if (bot) {
         const cfg = (api as any).runtime?.config?.current?.() ?? (api as any).config ?? {};
         const section = (cfg as any)?.channels?.[MAX_CHANNEL_ID] ?? {};
         await resolveMaxRuntimeControlCallback({
           action: control,
           cfg,
-          accountId: DEFAULT_ACCOUNT_ID,
+          accountId,
           senderId: facts.senderId,
           allowFrom: Array.isArray(section.allowFrom) ? section.allowFrom : [],
           sourceText: facts.callbackSourceText,
@@ -1172,15 +1664,13 @@ export async function handleUpdate(api: OpenClawPluginApi, update: any, token: s
   }
 
   // Inline keyboard callbacks: MAX shows a spinner on the button until the
-  // bot answers; acknowledge immediately. The API rejects a truly empty
-  // answer ("message or notification required"), so send a zero-width-space
-  // notification — it renders as a blank toast.
-  // The synthesized inbound still runs the full agent turn.
+  // bot answers; acknowledge immediately. A zero-width-space notification
+  // renders as a blank toast.
   if (facts.callbackId) {
-    const bot = getBot();
+    const bot = getBot(accountId);
     if (bot) {
       try {
-        await bot.api.answerOnCallback(facts.callbackId, { notification: "\u200b" } as any);
+        await bot.api.answerOnCallback(facts.callbackId, { notification: "\u200b" });
       } catch (err: any) {
         api.logger.warn(`[MAX] answerOnCallback failed: ${err?.message ?? err}`);
       }
@@ -1189,8 +1679,22 @@ export async function handleUpdate(api: OpenClawPluginApi, update: any, token: s
 
   // Access gate BEFORE any download, session record or last-route write: a
   // blocked sender causes zero fetches and zero disk writes.
-  if (!(await checkDmAccess(api, facts))) return;
-  if (!(await checkGroupAccess(api, facts))) return;
+  if (!(await checkDmAccess(api, facts, accountId))) return;
+  if (!(await checkGroupAccess(api, facts, accountId))) return;
+
+  // Remember the admitted dialog for timestamp-based recovery of body-less
+  // message_created updates and directory listings.
+  if (!facts.isGroup && Number.isFinite(Number(facts.chatId))) {
+    void upsertMaxChat(accountId, {
+      chatId: Number(facts.chatId),
+      type: "dialog",
+      lastInboundAt: Date.now(),
+    }).catch(() => {});
+  }
+
+  if (!facts.callbackId && facts.text.trim() === "/models" && !facts.commentPostId) {
+    if (await sendMaxModelsMenu(api, facts, token, accountId)) return;
+  }
 
   await runInbound(api, facts, token);
 }
@@ -1218,75 +1722,111 @@ export default defineChannelPluginEntry({
   },
   async registerFull(api: OpenClawPluginApi) {
     const cfg = api.config as any;
-    const section = cfg?.channels?.[MAX_CHANNEL_ID];
-    const token = section?.token as string | undefined;
-
-    if (!token) {
+    const ids = listMaxAccountIds(cfg);
+    const accounts = ids
+      .map((id) => resolveAccount(cfg, id))
+      .filter((account) => account.enabled);
+    const configured = accounts.filter((account) => account.token);
+    for (const account of accounts) {
+      const warning = resolveGroupPolicyWarning({
+        groupPolicy: account.groupPolicy,
+        groupAllowFrom: account.groupAllowFrom,
+      });
+      if (warning) api.logger.warn(`[MAX] ${warning}`);
+    }
+    if (configured.length === 0) {
       api.logger.warn("[MAX] No token found, bot not initialized");
-      return;
     }
 
-    const groupWarning = resolveGroupPolicyWarning(section);
-    if (groupWarning) api.logger.warn(`[MAX] ${groupWarning}`);
-
     // The channel gateway lifecycle (gateway.startAccount) owns bot startup;
-    // here we expose the inbound handler and the webhook HTTP route.
-    setMaxUpdateHandler((update, handlerToken) => handleUpdate(api, update, handlerToken));
+    // here we expose the inbound handler, tools and per-account webhook routes.
+    setMaxUpdateHandler((update, handlerToken, handlerAccountId) =>
+      handleUpdate(api, update, handlerToken, handlerAccountId ?? DEFAULT_ACCOUNT_ID),
+    );
 
-    // Agent tool: send a file into the current MAX chat. Registered as a
-    // factory so the per-run tool context (delivery route, agent, workspace)
-    // is captured fresh for each session.
+    // Agent tool: send a file into the current MAX chat.
     api.registerTool((toolCtx: any) => createMaxSendFileTool(toolCtx));
 
-    // --- Webhook handler ---
-    api.registerHttpRoute({
-      path: "/max/webhook",
-      auth: "plugin",
-      handler: async (req, res) => {
-        try {
-          if (section?.webhookSecret) {
-            const header = req.headers["x-max-bot-api-secret"];
-            const provided = Array.isArray(header) ? header[0] : header;
-            const expected = String(section.webhookSecret);
-            const authorized =
-              typeof provided === "string" &&
-              provided.length === expected.length &&
-              timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
-            if (!authorized) {
-              res.statusCode = 403;
-              res.end("forbidden");
+    for (const account of configured) {
+      const accountId = account.accountId ?? DEFAULT_ACCOUNT_ID;
+      const token = account.token;
+      if (account.transport !== "webhook" || !account.webhookUrl) continue;
+
+      // Durable journal before the webhook ACK + ordered per-chat queue.
+      const journal = await openMaxUpdateJournal({ accountId, warn: (m) => api.logger.warn(m) });
+      const queue = new MaxWebhookQueue({
+        journal,
+        handler: (update) => runOutsideInheritedRootWork(() => handleUpdate(api, update, token, accountId)),
+        log: api.logger,
+      });
+      for (const entry of await journal.listPending()) {
+        queue.enqueue({ key: entry.key, file: entry.file, update: entry.update });
+      }
+
+      api.registerHttpRoute({
+        path: account.webhookPath,
+        auth: "plugin",
+        handler: async (req, res) => {
+          try {
+            if (account.webhookSecret) {
+              const header = req.headers["x-max-bot-api-secret"];
+              const provided = Array.isArray(header) ? header[0] : header;
+              const expected = String(account.webhookSecret);
+              const authorized =
+                typeof provided === "string" &&
+                provided.length === expected.length &&
+                timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
+              if (!authorized) {
+                res.statusCode = 403;
+                res.end("forbidden");
+                return true;
+              }
+            }
+
+            const body = await new Promise<string>((resolve, reject) => {
+              let data = "";
+              req.on("data", (chunk) => (data += chunk));
+              req.on("end", () => resolve(data));
+              req.on("error", reject);
+            });
+
+            let update: any;
+            try {
+              update = JSON.parse(body);
+            } catch {
+              res.statusCode = 400;
+              res.end("bad request");
               return true;
             }
+            if (!update || typeof update !== "object") {
+              res.statusCode = 400;
+              res.end("bad request");
+              return true;
+            }
+
+            // Dedupe tombstones + durable append happen BEFORE the HTTP 200:
+            // a crash after ACK still replays the update after restart.
+            const key = maxUpdateKey(update);
+            if (key && journal.isCompleted(key)) {
+              res.statusCode = 200;
+              res.end("ok");
+              return true;
+            }
+            const appended = await journal.append(update, key);
+            res.statusCode = 200;
+            res.end("ok");
+            queue.enqueue({ key: appended.key, file: appended.file, update });
+            return true;
+          } catch (err: any) {
+            api.logger.error("[MAX] Webhook error: " + sanitizeMaxErrorForLog(err));
+            if (!res.headersSent) {
+              res.statusCode = 500;
+              res.end("error");
+            }
+            return true;
           }
-
-          const body = await new Promise<string>((resolve, reject) => {
-            let data = "";
-            req.on("data", (chunk) => (data += chunk));
-            req.on("end", () => resolve(data));
-            req.on("error", reject);
-          });
-
-          const update = JSON.parse(body);
-
-          // MAX requires a timely HTTP 200; process after ACK. The request's
-          // root-work admission ends with the response, so detach the async
-          // processing from that context (see runOutsideInheritedRootWork).
-          res.statusCode = 200;
-          res.end("ok");
-
-          runOutsideInheritedRootWork(() =>
-            handleUpdate(api, update, token).catch((err: any) =>
-              api.logger.error("[MAX] update handling failed: " + (err?.message ?? err))
-            )
-          );
-          return true;
-        } catch (err: any) {
-          api.logger.error("[MAX] Webhook error: " + err.message);
-          res.statusCode = 500;
-          res.end("error");
-          return true;
-        }
-      },
-    });
+        },
+      });
+    }
   },
 });

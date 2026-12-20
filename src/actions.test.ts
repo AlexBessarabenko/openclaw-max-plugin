@@ -57,10 +57,14 @@ beforeEach(() => {
 
 describe("describeMessageTool", () => {
   it("lists channel actions only when the token is configured", () => {
-    expect(maxMessageActions.describeMessageTool?.({ cfg: makeCfg("t") })).toEqual({
-      actions: ["edit", "delete", "pin", "unpin", "sticker", "sendAttachment"],
-      capabilities: ["presentation"],
-    });
+    const described = maxMessageActions.describeMessageTool?.({ cfg: makeCfg("t") }) as any;
+    expect(described.actions).toEqual([
+      "send", "edit", "delete", "pin", "unpin", "sticker", "sendAttachment",
+      "read", "list-pins", "channel-info", "member-info", "role-info", "permissions",
+    ]);
+    expect(described.actions).toContain("edit");
+    expect(described.actions).toContain("read");
+    expect(described.capabilities).toEqual(["presentation", "delivery-pin"]);
     expect(maxMessageActions.describeMessageTool?.({ cfg: makeCfg() })).toBeNull();
   });
 });
@@ -88,7 +92,8 @@ describe("supportsAction", () => {
     expect(supports("unpin")).toBe(true);
     expect(supports("sticker")).toBe(true);
     expect(supports("sendAttachment")).toBe(true);
-    expect(supports("send")).toBe(false);
+    expect(supports("send")).toBe(true);
+    expect(supports("read")).toBe(true);
     expect(supports("react")).toBe(false);
   });
 });

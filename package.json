@@ -1,6 +1,6 @@
 {
   "name": "@alexbessarabenko/openclaw-max",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "description": "MAX messenger channel plugin for OpenClaw",
   "license": "MIT",
   "type": "module",
@@ -9,14 +9,16 @@
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
+    "typecheck": "tsc --noEmit",
     "test": "vitest run && npm run check:sdk",
     "check:sdk": "node scripts/check-sdk-imports.mjs",
+    "check:pack": "npm pack --dry-run",
     "schema:update": "node scripts/update-schema.mjs"
   },
   "dependencies": {
     "@maxhub/max-bot-api-client-ts": "^1.1.0",
-    "undici": "^7.29.1",
-    "zod": "^4.4.3"
+    "undici": "^8.12.4",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.5.5",
@@ -26,7 +28,7 @@
     "yaml": "^2.9.1"
   },
   "peerDependencies": {
-    "openclaw": "^2026.7.1"
+    "openclaw": ">=2026.9.6"
   },
   "files": [
     "dist/",
@@ -35,6 +37,7 @@
     "channel.ts",
     "certs.ts",
     "setup-entry.ts",
+    "secret-contract-api.ts",
     "src/keyboards.ts",
     "src/media-access.ts",
     "src/send-file-tool.ts",
@@ -47,6 +50,16 @@
     "src/presentation.ts",
     "src/runtime-controls.ts",
     "src/markdown-tables.ts",
+    "src/format.ts",
+    "src/api.ts",
+    "src/secret-contract.ts",
+    "src/comments.ts",
+    "src/chat-registry.ts",
+    "src/consumer-lease.ts",
+    "src/consumers.ts",
+    "src/update-journal.ts",
+    "src/media-temp.ts",
+    "src/progress-draft.ts",
     "openclaw.plugin.json",
     "README.md",
     "CHANGELOG.md",
@@ -62,17 +75,22 @@
     "setupEntry": "./setup-entry.ts",
     "runtimeSetupEntry": "./dist/setup-entry.js",
     "compat": {
-      "pluginApi": ">=2026.7.1",
-      "minGatewayVersion": "2026.7.1"
+      "pluginApi": ">=2026.9.6",
+      "minGatewayVersion": "2026.9.6"
     },
     "build": {
-      "openclawVersion": "2026.7.1",
-      "pluginSdkVersion": "2026.7.1"
+      "openclawVersion": "2026.12.16",
+      "pluginSdkVersion": "2026.12.16"
     },
     "channel": {
       "id": "max",
       "label": "MAX Messenger",
       "blurb": "Connect OpenClaw to MAX messenger."
+    }
+  },
+  "peerDependenciesMeta": {
+    "openclaw": {
+      "optional": false
     }
   }
 }
