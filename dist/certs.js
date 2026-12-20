@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
-import { Agent, ProxyAgent } from "undici";
+import { Agent, ProxyAgent, fetch as undiciFetch } from "undici";
 /**
  * MAX API (platform-api2.max.ru) is served with a certificate chained to the
  * Russian national root CA ("Russian Trusted Root CA" / Минцифры), which is
@@ -93,10 +93,10 @@ export function createMaxScopedFetch(logger, proxyUrl) {
         }
         if (host && isMaxInfraHost(host)) {
             const dispatcher = getMaxDispatcher(logger, proxyUrl);
-            // Global fetch (not undici's own): it serializes the platform FormData/
-            // Blob correctly, while still accepting a dispatcher for scoped TLS.
+            // undici 8 Agent/ProxyAgent objects are only accepted by undici's own
+            // fetch (Node's bundled global fetch rejects them with UND_ERR_INVALID_ARG).
             if (dispatcher)
-                return globalThis.fetch(input, { ...init, dispatcher });
+                return undiciFetch(input, { ...init, dispatcher });
         }
         return globalThis.fetch(input, init);
     };

@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-20
+
+### Fixed
+
+- **Scoped MAX fetch with undici 8**: the CA-enriched undici `Agent`/`ProxyAgent`
+  is now passed to `undici.fetch` instead of Node's built-in global `fetch`,
+  which rejects undici 8 dispatchers with `UND_ERR_INVALID_ARG`. This broke all
+  MAX API requests (TLS `/me`, polling `getUpdates`, sends) while the Russian
+  CA trust is required. Verified live against `platform-api2.max.ru/me`.
+
 ## [0.7.0] - 2026-12-20
 
 Major reliability, security and API-surface release. Several patterns were
