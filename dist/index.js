@@ -1046,8 +1046,7 @@ export async function handleUpdate(api, update, token) {
     // Inline keyboard callbacks: MAX shows a spinner on the button until the
     // bot answers; acknowledge immediately. The API rejects a truly empty
     // answer ("message or notification required"), so send a zero-width-space
-    // notification — it renders as a blank toast. The SDK type lags behind
-    // the server and only declares `message`, hence the cast.
+    // notification — it renders as a blank toast.
     // The synthesized inbound still runs the full agent turn.
     if (facts.callbackId) {
         const bot = getBot();

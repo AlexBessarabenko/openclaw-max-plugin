@@ -1,6 +1,6 @@
 import type { OpenClawConfig } from "openclaw/plugin-sdk/channel-core";
 import type { ChannelMessagingAdapter } from "openclaw/plugin-sdk/core";
-import { Bot } from "@maxhub/max-bot-api";
+import { Bot } from "@maxhub/max-bot-api-client-ts";
 import type { ReplyPayload } from "openclaw/plugin-sdk/reply-payload";
 export declare const MAX_CHANNEL_ID = "max";
 export declare const DEFAULT_ACCOUNT_ID = "default";
@@ -169,7 +169,7 @@ type MaxProbe = {
         name?: string;
     };
 };
-export declare const maxPlugin: import("openclaw/plugin-sdk/channel-core").ChannelPlugin<ResolvedAccount, MaxProbe, unknown>;
+export declare const maxPlugin: import("openclaw/plugin-sdk/channel-core").ChannelPlugin<ResolvedAccount, MaxProbe, unknown, 1>;
 export declare function initializeBot(token: string, apiBaseUrl?: string, httpProxy?: string): Bot;
 export declare function getBot(): Bot | null;
 /**

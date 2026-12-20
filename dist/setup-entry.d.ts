@@ -6,7 +6,7 @@ declare const _default: {
             username?: string;
             name?: string;
         };
-    }, unknown>;
+    }, unknown, 1>;
 };
 export default _default;
 //# sourceMappingURL=setup-entry.d.ts.map

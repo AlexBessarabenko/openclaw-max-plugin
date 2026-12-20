@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-20
+
+### Changed
+
+- **MAX Bot API SDK renamed**: dependency moved from the deprecated
+  `@maxhub/max-bot-api@0.3.1` to its official successor
+  `@maxhub/max-bot-api-client-ts@^1.1.0` (same code, renamed package).
+  Wire types gained `notification` in `answerOnCallback`, so the cast in the
+  inline-callback ack is gone. `getAllChats` was removed upstream and
+  `addChatMembers` is deprecated; the plugin used neither.
+- **OpenClaw 2026.12.16 compatibility**: `openclaw/plugin-sdk/json-store` no
+  longer exports `readJsonFileWithFallback`; polling-state loading now uses
+  the sync `loadJsonFile` (present in both 2026.9.x and 2026.12.x).
+  Dev SDK bumped to OpenClaw 2026.12.16.
+
 ## [0.6.1] - 2026-09-29
 
 ### Added

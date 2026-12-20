@@ -13,7 +13,7 @@ declare const _default: {
     id: string;
     name: string;
     description: string;
-    configSchema: import("node_modules/openclaw/dist/zod-schema.implicit-mentions-Du1YLL_X.js").l;
+    configSchema: import("node_modules/openclaw/dist/zod-schema.implicit-mentions-BaCldYtW.js").p;
     register: (api: OpenClawPluginApi) => void;
     channelPlugin: import("openclaw/plugin-sdk/channel-core").ChannelPlugin<import("./channel.js").ResolvedAccount, {
         ok: boolean;
@@ -22,7 +22,7 @@ declare const _default: {
             username?: string;
             name?: string;
         };
-    }, unknown>;
+    }, unknown, 1>;
     setChannelRuntime?: (runtime: import("openclaw/plugin-sdk/channel-core").PluginRuntime) => void;
 };
 export default _default;

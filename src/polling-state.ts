@@ -1,6 +1,6 @@
 import path from "node:path";
 import { resolveStateDir } from "openclaw/plugin-sdk/state-paths";
-import { readJsonFileWithFallback, writeJsonFileAtomically } from "openclaw/plugin-sdk/json-store";
+import { loadJsonFile, writeJsonFileAtomically } from "openclaw/plugin-sdk/json-store";
 
 /**
  * Persistent per-account polling state: the long-polling marker plus the tail
@@ -24,10 +24,7 @@ export function resolveMaxPollingStatePath(accountId: string): string {
 
 export async function loadMaxPollingState(accountId: string): Promise<MaxPollingState> {
   try {
-    const { value } = await readJsonFileWithFallback<MaxPollingState>(
-      resolveMaxPollingStatePath(accountId),
-      {},
-    );
+    const value = loadJsonFile<MaxPollingState>(resolveMaxPollingStatePath(accountId));
     return value && typeof value === "object" ? value : {};
   } catch {
     // No HOME / unreadable state dir: polling simply starts fresh.

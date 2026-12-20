@@ -5,7 +5,7 @@ import type { ChannelGatewayContext } from "openclaw/plugin-sdk/channel-contract
 import type { ChannelMessagingAdapter } from "openclaw/plugin-sdk/core";
 import { buildProbeChannelStatusSummary } from "openclaw/plugin-sdk/channel-status";
 import { createComputedAccountStatusAdapter, createDefaultChannelRuntimeState } from "openclaw/plugin-sdk/status-helpers";
-import { Bot } from "@maxhub/max-bot-api";
+import { Bot } from "@maxhub/max-bot-api-client-ts";
 import { createMaxScopedFetch } from "./certs.js";
 import { getAgentScopedMediaLocalRoots } from "openclaw/plugin-sdk/media-runtime";
 import { downloadRemoteMedia, readLocalMedia } from "./src/media-access.js";

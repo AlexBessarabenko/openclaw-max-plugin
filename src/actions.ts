@@ -38,7 +38,7 @@ import type {
 } from "openclaw/plugin-sdk/channel-contract";
 import { jsonResult } from "openclaw/plugin-sdk/agent-runtime";
 import { readStringParam } from "openclaw/plugin-sdk/param-readers";
-import type { Bot } from "@maxhub/max-bot-api";
+import type { Bot } from "@maxhub/max-bot-api-client-ts";
 import {
   MAX_CHANNEL_ID,
   ensureBotForOutbound,
