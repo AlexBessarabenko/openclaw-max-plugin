@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { defineChannelPluginEntry } from "openclaw/plugin-sdk/channel-core";
+import { registerPluginHttpRoute } from "openclaw/plugin-sdk/webhook-ingress";
 import { createTypingCallbacks } from "openclaw/plugin-sdk/channel-outbound";
 import {
   getBot,
@@ -1763,9 +1764,16 @@ export default defineChannelPluginEntry({
         queue.enqueue({ key: entry.key, file: entry.file, update: entry.update });
       }
 
-      api.registerHttpRoute({
+      registerPluginHttpRoute({
         path: account.webhookPath,
         auth: "plugin",
+        match: "exact",
+        pluginId: "max",
+        source: "max-webhook",
+        accountId,
+        replaceExisting: true,
+        throwOnFailure: true,
+        log: (msg: string) => api.logger.warn(`[MAX] webhook route: ${msg}`),
         handler: async (req, res) => {
           try {
             if (account.webhookSecret) {

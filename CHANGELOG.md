@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.3] - 2026-12-22
+
+### Fixed
+
+- **Webhook route registration on OpenClaw 2026.12**: channel routes are
+  registered with `registerPluginHttpRoute` (`pluginId: "max"`,
+  `source: "max-webhook"`, `replaceExisting`, `throwOnFailure`) instead of
+  `api.registerHttpRoute`, which in 2026.12 did not leave a live route on the
+  gateway HTTP server. Without it `/max/webhook` returned 404 while the MAX
+  webhook subscription stayed active (polling is disabled while a webhook
+  subscription exists), so inbound messages stopped reaching the agent.
+
 ## [0.7.2] - 2026-12-20
 
 ### Added
