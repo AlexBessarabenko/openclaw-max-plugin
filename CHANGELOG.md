@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.5] - 2026-12-22
+
+### Fixed
+
+- **Streaming draft race**: partial-draft creation and edits are serialized on
+  one chain, and final delivery waits for the chain and marks the turn
+  finalized before checking `draft.mid`. A partial reply still in flight when
+  the final answer arrived used to create a separate "Привет! …" message next
+  to the final reply instead of being edited into it.
+
 ## [0.7.4] - 2026-12-22
 
 ### Fixed

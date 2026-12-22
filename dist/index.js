@@ -696,6 +696,7 @@ async function runInbound(api, facts, token) {
                     mid: null,
                     accumulated: "",
                     lastEditAt: 0,
+                    finalized: false,
                     chain: Promise.resolve(),
                 };
                 // One voice message per turn: tool-TTS + auto-TTS would otherwise
@@ -705,34 +706,36 @@ async function runInbound(api, facts, token) {
                     const mid = sent?.message?.body?.mid ?? sent?.body?.mid ?? sent?.id;
                     return mid != null ? String(mid) : null;
                 };
-                const editDraft = (text, final, attachments) => {
-                    draft.chain = draft.chain.then(async () => {
-                        const bot = getBot(inboundAccountId);
-                        if (!bot || !draft.mid)
-                            return;
+                /** Edit the draft message in place (called only inside draft.chain). */
+                const applyDraftEdit = async (text, final, attachments) => {
+                    const bot = getBot(inboundAccountId);
+                    if (!bot || !draft.mid)
+                        return;
+                    try {
+                        await bot.api.editMessage(draft.mid, {
+                            text: formatMaxOutboundText(text, resolveAccount(cfg, inboundAccountId).markdown, bot),
+                            format: "markdown",
+                            ...(attachments ? { attachments } : {}),
+                        });
+                    }
+                    catch {
+                        // invalid markdown must not lose the reply
                         try {
-                            await bot.api.editMessage(draft.mid, {
-                                text: formatMaxOutboundText(text, resolveAccount(cfg, inboundAccountId).markdown, bot),
-                                format: "markdown",
-                                ...(attachments ? { attachments } : {}),
-                            });
+                            await bot.api.editMessage(draft.mid, { text, ...(attachments ? { attachments } : {}) });
                         }
                         catch {
-                            // invalid markdown must not lose the reply
-                            try {
-                                await bot.api.editMessage(draft.mid, { text, ...(attachments ? { attachments } : {}) });
-                            }
-                            catch {
-                                // best-effort preview
-                            }
+                            // best-effort preview
                         }
-                        draft.lastEditAt = Date.now();
-                        if (!final) {
-                            // MAX clears the typing indicator on edit — renew it
-                            if (replyUserId == null)
-                                bot.api.sendAction(Number(chatId), "typing_on").catch(() => { });
-                        }
-                    });
+                    }
+                    draft.lastEditAt = Date.now();
+                    if (!final) {
+                        // MAX clears the typing indicator on edit — renew it
+                        if (replyUserId == null)
+                            bot.api.sendAction(Number(chatId), "typing_on").catch(() => { });
+                    }
+                };
+                const editDraft = (text, final, attachments) => {
+                    draft.chain = draft.chain.then(() => applyDraftEdit(text, final, attachments));
                     return draft.chain;
                 };
                 const onPartialReply = async (payload) => {
@@ -744,24 +747,39 @@ async function runInbound(api, facts, token) {
                     const bot = getBot(inboundAccountId);
                     if (!bot)
                         return false;
-                    draft.accumulated = text;
-                    const preview = text.slice(0, MAX_TEXT_LIMIT - 2) + " …";
-                    if (!draft.mid) {
-                        try {
-                            draft.mid = extractMid(await sendReplyMessage(bot, preview, { format: "markdown" }));
-                            noteOwnDraftMid(draft.mid);
+                    let result = false;
+                    // Serialize draft creation/edits on draft.chain: deliver() awaits the
+                    // chain before choosing between editing the draft and sending a new
+                    // message. Without this, a partial still in flight when the final
+                    // arrives creates an orphan "text …" message next to the answer.
+                    const job = draft.chain.then(async () => {
+                        if (draft.finalized)
+                            return;
+                        draft.accumulated = text;
+                        const preview = text.slice(0, MAX_TEXT_LIMIT - 2) + " …";
+                        if (!draft.mid) {
+                            try {
+                                draft.mid = extractMid(await sendReplyMessage(bot, preview, { format: "markdown" }));
+                                noteOwnDraftMid(draft.mid);
+                            }
+                            catch {
+                                draft.mid = null;
+                            }
+                            draft.lastEditAt = Date.now();
+                            result = Boolean(draft.mid);
+                            return;
                         }
-                        catch {
-                            draft.mid = null;
+                        // Throttle edits; deliver() writes the authoritative final text
+                        if (Date.now() - draft.lastEditAt < STREAM_EDIT_INTERVAL_MS) {
+                            result = true;
+                            return;
                         }
-                        draft.lastEditAt = Date.now();
-                        return Boolean(draft.mid);
-                    }
-                    // Throttle edits; deliver() writes the authoritative final text
-                    if (Date.now() - draft.lastEditAt < STREAM_EDIT_INTERVAL_MS)
-                        return true;
-                    await editDraft(preview, false);
-                    return true;
+                        await applyDraftEdit(preview, false);
+                        result = true;
+                    });
+                    draft.chain = job.catch(() => { });
+                    await job.catch(() => { });
+                    return result;
                 };
                 const topSection = cfg?.channels?.[MAX_CHANNEL_ID] ?? {};
                 const namedSection = inboundAccountId !== DEFAULT_ACCOUNT_ID
@@ -817,6 +835,11 @@ async function runInbound(api, facts, token) {
                                     }),
                                     deliver: async (payload) => {
                                         await closeProgress(payload?.isError === true);
+                                        // Wait for any in-flight streaming draft creation, then stop
+                                        // further partials: the final answer must edit the draft, not
+                                        // arrive as a second message next to an orphan "text …".
+                                        await draft.chain.catch(() => { });
+                                        draft.finalized = true;
                                         const bot = getBot(inboundAccountId);
                                         const out = typeof payload?.text === "string" ? payload.text : "";
                                         if (!bot)
