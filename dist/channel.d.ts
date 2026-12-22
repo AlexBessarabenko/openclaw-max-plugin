@@ -183,6 +183,8 @@ export declare function resolveMaxSendOptions(cfg: OpenClawConfig, channelData?:
 export declare function canonicalizeMaxPresentationPayload(payload: ReplyPayload): ReplyPayload;
 type InboundUpdateHandler = (update: any, token: string, accountId?: string) => Promise<void>;
 export declare function setMaxUpdateHandler(handler: InboundUpdateHandler): void;
+/** Registered by index.ts: starts the webhook queue consumer from the account task context. */
+export declare function setMaxWebhookConsumerStarter(fn: ((accountId: string) => void) | null): void;
 /**
  * Run `run` detached from any inherited gateway root-work admission context.
  *

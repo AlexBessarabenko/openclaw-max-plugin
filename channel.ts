@@ -822,9 +822,15 @@ async function sendMaxPayload(ctx: {
 // entry (index.ts), where the full plugin api is available.
 type InboundUpdateHandler = (update: any, token: string, accountId?: string) => Promise<void>;
 let updateHandler: InboundUpdateHandler | null = null;
+let webhookConsumerStarter: ((accountId: string) => void) | null = null;
 
 export function setMaxUpdateHandler(handler: InboundUpdateHandler): void {
   updateHandler = handler;
+}
+
+/** Registered by index.ts: starts the webhook queue consumer from the account task context. */
+export function setMaxWebhookConsumerStarter(fn: ((accountId: string) => void) | null): void {
+  webhookConsumerStarter = fn;
 }
 
 /**
@@ -1504,6 +1510,10 @@ async function runMaxAccount(ctx: ChannelGatewayContext<ResolvedAccount>): Promi
     try {
       await subscribeMaxWebhook(account);
       webhookActive = true;
+      // Start the webhook dispatch consumer from THIS account task context,
+      // never from the HTTP request handler (request admission is released
+      // when the response ends -> GatewayDrainingError on later dispatch).
+      webhookConsumerStarter?.(accountId);
       stopWebhookWatchdog = startMaxWebhookWatchdog({ account, log });
       log?.info(`[MAX] Webhook subscribed: ${account.webhookUrl}`);
     } catch (err: any) {

@@ -1,13 +1,17 @@
 import { maxUpdateChatKey } from "./update-journal.js";
 export const MAX_WEBHOOK_LANES = 4;
 const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000];
-function isGatewayDraining(err) {
-    const name = String(err?.name ?? "");
-    const code = String(err?.code ?? "");
-    const msg = String(err?.message ?? "");
-    return (/GatewayDraining|DrainingError/i.test(name) ||
-        /GATEWAY_DRAINING/i.test(code) ||
-        /draining|admission closed|gateway.*closing/i.test(msg));
+/** True when err or one of its causes (up to 5 deep) is the gateway drain refusal. */
+export function isMaxGatewayDrainingError(err) {
+    let current = err;
+    for (let depth = 0; depth <= 5; depth++) {
+        if (typeof current !== "object" || current === null)
+            return false;
+        if (current.name === "GatewayDrainingError")
+            return true;
+        current = current.cause;
+    }
+    return false;
 }
 export class MaxWebhookQueue {
     params;
@@ -15,10 +19,12 @@ export class MaxWebhookQueue {
     active = new Set();
     retryTimers = new Set();
     stopped = false;
+    started = false;
+    wake = null;
     constructor(params) {
         this.params = params;
     }
-    /** Add one entry (already persisted in the journal) to its chat lane. */
+    /** Route handler side: persist already done; only buffer + wake the consumer. */
     enqueue(entry) {
         if (this.stopped || !entry.key)
             return;
@@ -32,28 +38,55 @@ export class MaxWebhookQueue {
             return;
         lane.push(entry);
         this.lanes.set(chat, lane);
-        this.pump();
+        this.notify();
     }
-    pump() {
-        if (this.stopped)
+    /** Start the consumer. MUST be called from the account task (gateway.startAccount), not from an HTTP handler. */
+    start() {
+        if (this.started || this.stopped)
             return;
+        this.started = true;
+        void this.consumeLoop();
+    }
+    notify() {
+        const w = this.wake;
+        this.wake = null;
+        w?.();
+    }
+    waitForWork() {
+        if (this.stopped)
+            return Promise.resolve();
+        return new Promise((resolve) => {
+            this.wake = resolve;
+        });
+    }
+    hasRunnableLane() {
+        for (const [chat, lane] of this.lanes) {
+            if (!this.active.has(chat) && lane.length > 0)
+                return true;
+        }
+        return false;
+    }
+    async consumeLoop() {
         const limit = this.params.maxLanes ?? MAX_WEBHOOK_LANES;
-        while (this.active.size < limit) {
-            let picked = null;
-            for (const [chat, lane] of this.lanes) {
-                if (this.active.has(chat))
-                    continue;
-                if (lane.length > 0) {
+        while (!this.stopped) {
+            if (!this.started)
+                return;
+            while (this.active.size < limit && this.hasRunnableLane()) {
+                let picked = null;
+                for (const [chat, lane] of [...this.lanes.entries()]) {
+                    if (this.active.has(chat) || lane.length === 0)
+                        continue;
                     picked = { chat, entry: lane.shift() };
                     if (lane.length === 0)
                         this.lanes.delete(chat);
                     break;
                 }
+                if (!picked)
+                    break;
+                this.active.add(picked.chat);
+                void this.run(picked.chat, picked.entry);
             }
-            if (!picked)
-                return;
-            this.active.add(picked.chat);
-            void this.run(picked.chat, picked.entry);
+            await this.waitForWork();
         }
     }
     async run(chat, entry) {
@@ -62,17 +95,18 @@ export class MaxWebhookQueue {
             await this.params.journal.complete(entry.key, entry.file).catch(() => { });
         }
         catch (err) {
-            if (isGatewayDraining(err)) {
+            if (isMaxGatewayDrainingError(err)) {
                 this.params.log?.warn?.(`[MAX] gateway draining; update queued for retry: ${err?.message ?? err}`);
                 this.retryLater(chat, entry, 0);
-                return;
             }
-            this.params.log?.error?.(`[MAX] webhook update failed: ${err?.message ?? err}`);
-            await this.params.journal.discard(entry.key, entry.file).catch(() => { });
+            else {
+                this.params.log?.error?.(`[MAX] webhook update failed: ${err?.message ?? err}`);
+                await this.params.journal.discard(entry.key, entry.file).catch(() => { });
+            }
         }
         finally {
             this.active.delete(chat);
-            this.pump();
+            this.notify();
         }
     }
     retryLater(chat, entry, attempt) {
@@ -86,7 +120,7 @@ export class MaxWebhookQueue {
             const lane = this.lanes.get(chat) ?? [];
             lane.unshift(entry);
             this.lanes.set(chat, lane);
-            this.pump();
+            this.notify();
         }, delay);
         timer.unref?.();
         this.retryTimers.add(timer);
@@ -94,9 +128,11 @@ export class MaxWebhookQueue {
     /** Stop timers; pending entries stay in the journal for the next start. */
     stop() {
         this.stopped = true;
+        this.started = false;
         for (const t of this.retryTimers)
             clearTimeout(t);
         this.retryTimers.clear();
+        this.notify();
     }
 }
 //# sourceMappingURL=consumers.js.map

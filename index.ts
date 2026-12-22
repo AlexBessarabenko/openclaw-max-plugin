@@ -9,6 +9,7 @@ import {
   normalizeMaxTarget,
   runOutsideInheritedRootWork,
   setMaxUpdateHandler,
+  setMaxWebhookConsumerStarter,
   resolveGroupPolicyWarning,
   resolveMaxSendOptions,
   sendMaxMedia,
@@ -24,7 +25,7 @@ import {
 } from "./channel.js";
 import { maxApiRequest } from "./src/api.js";
 import { openMaxUpdateJournal, maxUpdateKey, type MaxUpdateJournal } from "./src/update-journal.js";
-import { MaxWebhookQueue } from "./src/consumers.js";
+import { MaxWebhookQueue, isMaxGatewayDrainingError } from "./src/consumers.js";
 import { sendMaxComment } from "./src/comments.js";
 import { recentMaxDialogs, upsertMaxChat, markMaxChatRemoved } from "./src/chat-registry.js";
 import { safeMaxMediaFilename } from "./src/media-temp.js";
@@ -42,7 +43,7 @@ import {
   MAX_INBOUND_ATTACHMENTS,
 } from "./src/media-access.js";
 import { createMaxSendFileTool } from "./src/send-file-tool.js";
-import { isDuplicate } from "./src/dedup.js";
+import { isDuplicate, unmarkDuplicate } from "./src/dedup.js";
 import { acquireChatSendSlot } from "./src/send-limiter.js";
 import { decodeMaxPresentationCallback } from "./src/presentation.js";
 import { resolveMaxRuntimeControlCallback } from "./src/runtime-controls.js";
@@ -1697,7 +1698,14 @@ export async function handleUpdate(
     if (await sendMaxModelsMenu(api, facts, token, accountId)) return;
   }
 
-  await runInbound(api, facts, token);
+  try {
+    await runInbound(api, facts, token);
+  } catch (err) {
+    // A gateway-draining refusal happens before core adopted the turn: undo
+    // the dedup mark so the queued retry is processed instead of ignored.
+    if (isMaxGatewayDrainingError(err)) unmarkDuplicate(facts.messageId);
+    throw err;
+  }
 }
 
 export default defineChannelPluginEntry({
@@ -1748,6 +1756,8 @@ export default defineChannelPluginEntry({
     // Agent tool: send a file into the current MAX chat.
     api.registerTool((toolCtx: any) => createMaxSendFileTool(toolCtx));
 
+    const webhookQueues = new Map<string, MaxWebhookQueue>();
+    setMaxWebhookConsumerStarter((id) => webhookQueues.get(id)?.start());
     for (const account of configured) {
       const accountId = account.accountId ?? DEFAULT_ACCOUNT_ID;
       const token = account.token;
@@ -1757,9 +1767,12 @@ export default defineChannelPluginEntry({
       const journal = await openMaxUpdateJournal({ accountId, warn: (m) => api.logger.warn(m) });
       const queue = new MaxWebhookQueue({
         journal,
-        handler: (update) => runOutsideInheritedRootWork(() => handleUpdate(api, update, token, accountId)),
+        // Dispatch runs from the queue consumer started by the account task
+        // (gateway.startAccount), never from the HTTP request context.
+        handler: (update) => handleUpdate(api, update, token, accountId),
         log: api.logger,
       });
+      webhookQueues.set(accountId, queue);
       for (const entry of await journal.listPending()) {
         queue.enqueue({ key: entry.key, file: entry.file, update: entry.update });
       }

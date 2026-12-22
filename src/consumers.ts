@@ -1,9 +1,13 @@
 /**
  * Ordered per-chat inbound queue for webhook updates, backed by the durable
  * update journal: updates of one chat are processed strictly in arrival order,
- * up to MAX_WEBHOOK_LANES chats in parallel. A gateway-draining refusal keeps
- * the entry pending and retries after the gateway returns; other processing
- * errors are logged and the entry is completed (no infinite retry loop).
+ * up to MAX_WEBHOOK_LANES chats in parallel.
+ *
+ * IMPORTANT: the gateway runs plugin HTTP handlers inside a request-scoped
+ * root-work admission context. Work that starts from that context later fails
+ * with GatewayDrainingError once the HTTP response is finished. Therefore the
+ * route handler only persists + enqueues (push); the actual dispatch runs in a
+ * consumer started by the account lifecycle (start()), outside any request.
  */
 import type { MaxUpdateJournal } from "./update-journal.js";
 import { maxUpdateChatKey } from "./update-journal.js";
@@ -14,15 +18,15 @@ const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000];
 export type WebhookQueueEntry = { key: string; file?: string; update: any };
 export type WebhookHandler = (update: any) => Promise<void>;
 
-function isGatewayDraining(err: any): boolean {
-  const name = String(err?.name ?? "");
-  const code = String(err?.code ?? "");
-  const msg = String(err?.message ?? "");
-  return (
-    /GatewayDraining|DrainingError/i.test(name) ||
-    /GATEWAY_DRAINING/i.test(code) ||
-    /draining|admission closed|gateway.*closing/i.test(msg)
-  );
+/** True when err or one of its causes (up to 5 deep) is the gateway drain refusal. */
+export function isMaxGatewayDrainingError(err: unknown): boolean {
+  let current: any = err;
+  for (let depth = 0; depth <= 5; depth++) {
+    if (typeof current !== "object" || current === null) return false;
+    if (current.name === "GatewayDrainingError") return true;
+    current = current.cause;
+  }
+  return false;
 }
 
 export class MaxWebhookQueue {
@@ -30,6 +34,8 @@ export class MaxWebhookQueue {
   private active = new Set<string>();
   private retryTimers = new Set<ReturnType<typeof setTimeout>>();
   private stopped = false;
+  private started = false;
+  private wake: (() => void) | null = null;
 
   constructor(
     private readonly params: {
@@ -41,7 +47,7 @@ export class MaxWebhookQueue {
     },
   ) {}
 
-  /** Add one entry (already persisted in the journal) to its chat lane. */
+  /** Route handler side: persist already done; only buffer + wake the consumer. */
   enqueue(entry: WebhookQueueEntry): void {
     if (this.stopped || !entry.key) return;
     if (this.params.journal.isCompleted(entry.key)) {
@@ -53,25 +59,53 @@ export class MaxWebhookQueue {
     if (lane.some((e) => e.key === entry.key)) return;
     lane.push(entry);
     this.lanes.set(chat, lane);
-    this.pump();
+    this.notify();
   }
 
-  private pump(): void {
-    if (this.stopped) return;
+  /** Start the consumer. MUST be called from the account task (gateway.startAccount), not from an HTTP handler. */
+  start(): void {
+    if (this.started || this.stopped) return;
+    this.started = true;
+    void this.consumeLoop();
+  }
+
+  private notify(): void {
+    const w = this.wake;
+    this.wake = null;
+    w?.();
+  }
+
+  private waitForWork(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.wake = resolve;
+    });
+  }
+
+  private hasRunnableLane(): boolean {
+    for (const [chat, lane] of this.lanes) {
+      if (!this.active.has(chat) && lane.length > 0) return true;
+    }
+    return false;
+  }
+
+  private async consumeLoop(): Promise<void> {
     const limit = this.params.maxLanes ?? MAX_WEBHOOK_LANES;
-    while (this.active.size < limit) {
-      let picked: { chat: string; entry: WebhookQueueEntry } | null = null;
-      for (const [chat, lane] of this.lanes) {
-        if (this.active.has(chat)) continue;
-        if (lane.length > 0) {
+    while (!this.stopped) {
+      if (!this.started) return;
+      while (this.active.size < limit && this.hasRunnableLane()) {
+        let picked: { chat: string; entry: WebhookQueueEntry } | null = null;
+        for (const [chat, lane] of [...this.lanes.entries()]) {
+          if (this.active.has(chat) || lane.length === 0) continue;
           picked = { chat, entry: lane.shift()! };
           if (lane.length === 0) this.lanes.delete(chat);
           break;
         }
+        if (!picked) break;
+        this.active.add(picked.chat);
+        void this.run(picked.chat, picked.entry);
       }
-      if (!picked) return;
-      this.active.add(picked.chat);
-      void this.run(picked.chat, picked.entry);
+      await this.waitForWork();
     }
   }
 
@@ -80,16 +114,16 @@ export class MaxWebhookQueue {
       await this.params.handler(entry.update);
       await this.params.journal.complete(entry.key, entry.file).catch(() => {});
     } catch (err: any) {
-      if (isGatewayDraining(err)) {
+      if (isMaxGatewayDrainingError(err)) {
         this.params.log?.warn?.(`[MAX] gateway draining; update queued for retry: ${err?.message ?? err}`);
         this.retryLater(chat, entry, 0);
-        return;
+      } else {
+        this.params.log?.error?.(`[MAX] webhook update failed: ${err?.message ?? err}`);
+        await this.params.journal.discard(entry.key, entry.file).catch(() => {});
       }
-      this.params.log?.error?.(`[MAX] webhook update failed: ${err?.message ?? err}`);
-      await this.params.journal.discard(entry.key, entry.file).catch(() => {});
     } finally {
       this.active.delete(chat);
-      this.pump();
+      this.notify();
     }
   }
 
@@ -102,7 +136,7 @@ export class MaxWebhookQueue {
       const lane = this.lanes.get(chat) ?? [];
       lane.unshift(entry);
       this.lanes.set(chat, lane);
-      this.pump();
+      this.notify();
     }, delay);
     timer.unref?.();
     this.retryTimers.add(timer);
@@ -111,7 +145,9 @@ export class MaxWebhookQueue {
   /** Stop timers; pending entries stay in the journal for the next start. */
   stop(): void {
     this.stopped = true;
+    this.started = false;
     for (const t of this.retryTimers) clearTimeout(t);
     this.retryTimers.clear();
+    this.notify();
   }
 }

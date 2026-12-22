@@ -29,6 +29,13 @@ export function isDuplicate(messageId) {
     seenMessages.set(messageId, now);
     return false;
 }
+/**
+ * Remove an id after a failed (e.g. gateway-draining) attempt, so a retry of
+ * the same update is processed instead of being dropped as a duplicate.
+ */
+export function unmarkDuplicate(messageId) {
+    seenMessages.delete(messageId);
+}
 /** Load persisted ids (from the last run) into the filter with a fresh TTL. */
 export function primeSeenMessageIds(ids) {
     const now = Date.now();

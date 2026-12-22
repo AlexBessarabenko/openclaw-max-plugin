@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.4] - 2026-12-22
+
+### Fixed
+
+- **Webhook dispatch no longer inherits the HTTP request admission**: the
+  webhook route only persists + enqueues; a consumer started from the account
+  task (`gateway.startAccount`) dispatches updates, so agent runs no longer fail
+  with `GatewayDrainingError: Gateway is temporarily unavailable` after the
+  HTTP response ends (OpenClaw 2026.12 replaced the global root-work ALS the
+  old `runOutsideInheritedRootWork` hack relied on).
+- **Draining retry no longer dropped by dedup**: a failed (gateway-draining)
+  turn unmarks its message id so the queued retry is processed instead of
+  being ignored as a duplicate.
+
 ## [0.7.3] - 2026-12-22
 
 ### Fixed

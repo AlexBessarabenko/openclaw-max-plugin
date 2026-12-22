@@ -655,8 +655,13 @@ async function sendMaxPayload(ctx) {
     };
 }
 let updateHandler = null;
+let webhookConsumerStarter = null;
 export function setMaxUpdateHandler(handler) {
     updateHandler = handler;
+}
+/** Registered by index.ts: starts the webhook queue consumer from the account task context. */
+export function setMaxWebhookConsumerStarter(fn) {
+    webhookConsumerStarter = fn;
 }
 /**
  * Run `run` detached from any inherited gateway root-work admission context.
@@ -1304,6 +1309,10 @@ async function runMaxAccount(ctx) {
         try {
             await subscribeMaxWebhook(account);
             webhookActive = true;
+            // Start the webhook dispatch consumer from THIS account task context,
+            // never from the HTTP request handler (request admission is released
+            // when the response ends -> GatewayDrainingError on later dispatch).
+            webhookConsumerStarter?.(accountId);
             stopWebhookWatchdog = startMaxWebhookWatchdog({ account, log });
             log?.info(`[MAX] Webhook subscribed: ${account.webhookUrl}`);
         }

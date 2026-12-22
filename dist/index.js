@@ -2,10 +2,10 @@ import { timingSafeEqual } from "node:crypto";
 import { defineChannelPluginEntry } from "openclaw/plugin-sdk/channel-core";
 import { registerPluginHttpRoute } from "openclaw/plugin-sdk/webhook-ingress";
 import { createTypingCallbacks } from "openclaw/plugin-sdk/channel-outbound";
-import { getBot, getMaxFetch, maxPlugin, normalizeMaxTarget, runOutsideInheritedRootWork, setMaxUpdateHandler, resolveGroupPolicyWarning, resolveMaxSendOptions, sendMaxMedia, resolveMaxUploadType, resolveAccount, listMaxAccountIds, formatMaxOutboundText, DEFAULT_ACCOUNT_ID, MAX_CHANNEL_ID, } from "./channel.js";
+import { getBot, getMaxFetch, maxPlugin, normalizeMaxTarget, setMaxUpdateHandler, setMaxWebhookConsumerStarter, resolveGroupPolicyWarning, resolveMaxSendOptions, sendMaxMedia, resolveMaxUploadType, resolveAccount, listMaxAccountIds, formatMaxOutboundText, DEFAULT_ACCOUNT_ID, MAX_CHANNEL_ID, } from "./channel.js";
 import { maxApiRequest } from "./src/api.js";
 import { openMaxUpdateJournal, maxUpdateKey } from "./src/update-journal.js";
-import { MaxWebhookQueue } from "./src/consumers.js";
+import { MaxWebhookQueue, isMaxGatewayDrainingError } from "./src/consumers.js";
 import { sendMaxComment } from "./src/comments.js";
 import { recentMaxDialogs, upsertMaxChat, markMaxChatRemoved } from "./src/chat-registry.js";
 import { safeMaxMediaFilename } from "./src/media-temp.js";
@@ -14,7 +14,7 @@ import { getAgentScopedMediaLocalRoots } from "openclaw/plugin-sdk/media-runtime
 import { resolvePayloadKeyboardButtons, toInlineKeyboardAttachment, } from "./src/keyboards.js";
 import { downloadRemoteMedia, MAX_ATTACHMENT_BYTES, MAX_INBOUND_ATTACHMENTS, } from "./src/media-access.js";
 import { createMaxSendFileTool } from "./src/send-file-tool.js";
-import { isDuplicate } from "./src/dedup.js";
+import { isDuplicate, unmarkDuplicate } from "./src/dedup.js";
 import { acquireChatSendSlot } from "./src/send-limiter.js";
 import { decodeMaxPresentationCallback } from "./src/presentation.js";
 import { resolveMaxRuntimeControlCallback } from "./src/runtime-controls.js";
@@ -1483,7 +1483,16 @@ export async function handleUpdate(api, update, token, accountId = DEFAULT_ACCOU
         if (await sendMaxModelsMenu(api, facts, token, accountId))
             return;
     }
-    await runInbound(api, facts, token);
+    try {
+        await runInbound(api, facts, token);
+    }
+    catch (err) {
+        // A gateway-draining refusal happens before core adopted the turn: undo
+        // the dedup mark so the queued retry is processed instead of ignored.
+        if (isMaxGatewayDrainingError(err))
+            unmarkDuplicate(facts.messageId);
+        throw err;
+    }
 }
 export default defineChannelPluginEntry({
     id: MAX_CHANNEL_ID,
@@ -1526,6 +1535,8 @@ export default defineChannelPluginEntry({
         setMaxUpdateHandler((update, handlerToken, handlerAccountId) => handleUpdate(api, update, handlerToken, handlerAccountId ?? DEFAULT_ACCOUNT_ID));
         // Agent tool: send a file into the current MAX chat.
         api.registerTool((toolCtx) => createMaxSendFileTool(toolCtx));
+        const webhookQueues = new Map();
+        setMaxWebhookConsumerStarter((id) => webhookQueues.get(id)?.start());
         for (const account of configured) {
             const accountId = account.accountId ?? DEFAULT_ACCOUNT_ID;
             const token = account.token;
@@ -1535,9 +1546,12 @@ export default defineChannelPluginEntry({
             const journal = await openMaxUpdateJournal({ accountId, warn: (m) => api.logger.warn(m) });
             const queue = new MaxWebhookQueue({
                 journal,
-                handler: (update) => runOutsideInheritedRootWork(() => handleUpdate(api, update, token, accountId)),
+                // Dispatch runs from the queue consumer started by the account task
+                // (gateway.startAccount), never from the HTTP request context.
+                handler: (update) => handleUpdate(api, update, token, accountId),
                 log: api.logger,
             });
+            webhookQueues.set(accountId, queue);
             for (const entry of await journal.listPending()) {
                 queue.enqueue({ key: entry.key, file: entry.file, update: entry.update });
             }

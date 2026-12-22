@@ -214,6 +214,7 @@ describe("webhook journal and ordered queue", () => {
       const entry = await journal.append(update, key);
       queue.enqueue({ key, file: entry.file, update });
     }
+    queue.start();
     await new Promise((r) => setTimeout(r, 20));
     // a2 must wait for a1 (same chat); b1 runs in parallel
     expect(order).toContain("start:a1");
@@ -242,6 +243,7 @@ describe("webhook journal and ordered queue", () => {
       },
     });
     queue.enqueue({ key, file: entry.file, update });
+    queue.start();
     await vi.advanceTimersByTimeAsync(10);
     expect(calls).toBe(1);
     expect(await journal.listPending()).toHaveLength(1);
